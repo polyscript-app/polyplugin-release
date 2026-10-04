@@ -1412,20 +1412,21 @@
   function resolveExistingPath(pathValue) {
     const raw = String(pathValue || "").trim();
     if (!raw) return "";
-    const resolved = typeof (utils == null ? void 0 : utils.resolvePath) === "function" ? utils.resolvePath(raw) : raw;
+    if (!raw.startsWith("/")) return "";
+    let resolved = raw;
+    try {
+      if (typeof (utils == null ? void 0 : utils.resolvePath) === "function") {
+        resolved = utils.resolvePath(raw) || "";
+      }
+    } catch (e) {
+      console.log(`POLYSCRIPT-ERROR: Ignoring unusable path "${raw}": ${e.message}`);
+      return "";
+    }
+    if (!resolved) return "";
     if ((file == null ? void 0 : file.exists) && !file.exists(resolved)) return "";
     return resolved;
   }
   function resolveBundledNativeHelperPath() {
-    const candidates = [
-      "dist/native/PolyscriptTTSHelper",
-      "native/PolyscriptTTSHelper/.build/release/PolyscriptTTSHelper",
-      "native/PolyscriptTTSHelper/.build/debug/PolyscriptTTSHelper"
-    ];
-    for (const candidate of candidates) {
-      const resolved = resolveExistingPath(candidate);
-      if (resolved) return resolved;
-    }
     return "";
   }
   function normalizeTtsSettings(raw = {}) {
@@ -1472,13 +1473,22 @@
       cloudFallback: (_m = preferences == null ? void 0 : preferences.get) == null ? void 0 : _m.call(preferences, "ttsCloudFallback")
     });
   }
+  function safeLoadFromPreferences(loader, fallback) {
+    try {
+      const value = loader();
+      return value == null ? fallback : value;
+    } catch (e) {
+      console.log(`POLYSCRIPT-ERROR: Failed to load settings from preferences: ${e.message}`);
+      return fallback;
+    }
+  }
   var savedLoginEmailCache = (() => {
     var _a5;
     const raw = (_a5 = preferences == null ? void 0 : preferences.get) == null ? void 0 : _a5.call(preferences, "polyscriptLoginEmail");
     return typeof raw === "string" ? raw.trim() : "";
   })();
-  var sentenceSettingsCache = loadSentenceSettingsFromPreferences();
-  var ttsSettingsCache = loadTtsSettingsFromPreferences();
+  var sentenceSettingsCache = safeLoadFromPreferences(loadSentenceSettingsFromPreferences, normalizeSentenceSettings({}));
+  var ttsSettingsCache = safeLoadFromPreferences(loadTtsSettingsFromPreferences, normalizeTtsSettings({}));
   var _a3;
   var ttsVoiceMapCache = parseTtsVoiceMap((_a3 = preferences == null ? void 0 : preferences.get) == null ? void 0 : _a3.call(preferences, "ttsVoiceMap"));
   var ttsDebugEnabledCache = (() => {
