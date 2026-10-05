@@ -1025,7 +1025,14 @@
   var lastSentenceIndex = -1;
   var lastActiveSubtitleIndex = -1;
   var lastSourceSubtitleIndex = -1;
-  var translationProvider = preferences && typeof preferences.get === "function" && preferences.get("translationProvider") || "google";
+  var TRANSLATION_PROVIDERS = ["auto", "apple", "google", "polyscript"];
+  function normalizeTranslationProvider(value) {
+    const raw = String(value || "").trim().toLowerCase();
+    return TRANSLATION_PROVIDERS.includes(raw) ? raw : "google";
+  }
+  var translationProvider = normalizeTranslationProvider(
+    preferences && typeof preferences.get === "function" && preferences.get("translationProvider")
+  );
   var polyscriptToken = preferences && typeof preferences.get === "function" && preferences.get("polyscriptToken") || "";
   var DEFAULT_POLYSCRIPT_BASE_URL = "https://polyscript.app";
   var DEFAULT_NATIVE_BASE_URL = "http://127.0.0.1:8123";
@@ -1890,8 +1897,8 @@
       targetLang = nextTarget;
       (_a5 = preferences == null ? void 0 : preferences.set) == null ? void 0 : _a5.call(preferences, "targetLang", targetLang);
     }
-    const nextProvider = snapshot.translationProvider;
-    if (nextProvider === "google" || nextProvider === "polyscript") {
+    const nextProvider = normalizeTranslationProvider(snapshot.translationProvider);
+    if (TRANSLATION_PROVIDERS.includes(String(snapshot.translationProvider || "").trim().toLowerCase())) {
       translationProvider = nextProvider;
       (_b = preferences == null ? void 0 : preferences.set) == null ? void 0 : _b.call(preferences, "translationProvider", translationProvider);
     }
@@ -3426,13 +3433,29 @@
       core.osd("POLYSCRIPT: Personal Voice request failed", 2e3);
     }
   }
+  var HOME_DIR_LOOKUP = "/usr/bin/dscl . -read /Users/$(/usr/bin/id -un) NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}'";
+  function bundledNativeHelperSpawnScript(port) {
+    return [
+      `HOME_DIR=$(${HOME_DIR_LOOKUP})`,
+      `BASE="$HOME_DIR/Library/Application Support/com.colliderli.iina/plugins"`,
+      `for c in "$BASE/app.polyscript.iina-plugin.iinaplugin/dist/native/PolyscriptTTSHelper" "$BASE/polyplugin.iinaplugin-dev/dist/native/PolyscriptTTSHelper"; do`,
+      `  if [ -x "$c" ]; then "$c" --port ${port} >>/tmp/polyscript_tts.log 2>&1 & exit 0; fi`,
+      `done`,
+      `exit 1`
+    ].join("\n");
+  }
   async function startNativeHelper() {
     const settings = getTtsSettings();
-    if (!settings.nativeHelperPath || !(utils == null ? void 0 : utils.exec)) return false;
+    if (!(utils == null ? void 0 : utils.exec)) return false;
     const port = getNativePort(settings.nativeBaseUrl);
-    const cmd = `${shellQuote(settings.nativeHelperPath)} --port ${port} >/tmp/polyscript_tts.log 2>&1 &`;
+    const configured = String(settings.nativeHelperPath || "").trim();
+    const cmd = configured ? `${shellQuote(configured)} --port ${port} >/tmp/polyscript_tts.log 2>&1 &` : `${bundledNativeHelperSpawnScript(port)}`;
     try {
-      await utils.exec("/bin/sh", ["-c", cmd]);
+      const result = await utils.exec("/bin/sh", ["-c", cmd]);
+      if (result && typeof result.status === "number" && result.status !== 0) {
+        console.log(`POLYSCRIPT-WARN: Native helper spawn exited ${result.status}: ${String(result.stderr || "").trim()}`);
+        return false;
+      }
       return true;
     } catch {
       return false;
@@ -5333,7 +5356,7 @@ connect(0);`;
         buildMenu();
         return;
       case "translationProvider":
-        translationProvider = value === "polyscript" ? "polyscript" : "google";
+        translationProvider = normalizeTranslationProvider(value);
         (_c = preferences == null ? void 0 : preferences.set) == null ? void 0 : _c.call(preferences, "translationProvider", translationProvider);
         (_d = preferences == null ? void 0 : preferences.sync) == null ? void 0 : _d.call(preferences);
         clearTranslationCaches();
@@ -6079,6 +6102,43 @@ connect(0);`;
         void castToTvViaPolyscript();
       })
     );
+    const providerMenuItem = menu.item(`Translation Provider (${translationProviderLabel()})`);
+    providerMenuItem.addSubMenuItem(
+      menu.item("Auto (Apple \u2192 Google \u2192 AI)", () => {
+        applyTranslationProvider("auto");
+      })
+    );
+    providerMenuItem.addSubMenuItem(
+      menu.item(appleTranslationMenuLabel(), () => {
+        applyTranslationProvider("apple");
+      })
+    );
+    providerMenuItem.addSubMenuItem(
+      menu.item("Google Translate", () => {
+        applyTranslationProvider("google");
+      })
+    );
+    providerMenuItem.addSubMenuItem(
+      menu.item("Polyscript LLM", () => {
+        applyTranslationProvider("polyscript");
+      })
+    );
+    providerMenuItem.addSubMenuItem(
+      menu.item("Check Apple Translation Support...", () => {
+        if (!appleTranslationCapsCache) {
+          core.osd("POLYSCRIPT: Checking Apple Translation support...", 1500);
+        }
+        probeAppleTranslationCapabilities({ force: true }).then((result) => {
+          buildMenu();
+          if (!result.available) {
+            core.osd(`POLYSCRIPT: Apple translation unavailable \u2014 ${result.reason || "unknown reason"}`, 5e3);
+            return;
+          }
+          core.osd(`POLYSCRIPT: Apple translation supports ${result.languages.length} languages`, 3e3);
+        });
+      })
+    );
+    menu.addItem(providerMenuItem);
     menu.addItem(
       menu.item("Re-translate Subtitles", () => {
         translateCurrentSubtitleFile();
@@ -6152,17 +6212,8 @@ connect(0);`;
         })
       );
       menu.addItem(
-        menu.item(`Translation Provider (${translationProvider === "polyscript" ? "LLM" : "Google"})`, () => {
-          var _a5, _b;
-          translationProvider = translationProvider === "google" ? "polyscript" : "google";
-          (_a5 = preferences == null ? void 0 : preferences.set) == null ? void 0 : _a5.call(preferences, "translationProvider", translationProvider);
-          (_b = preferences == null ? void 0 : preferences.sync) == null ? void 0 : _b.call(preferences);
-          clearTranslationCaches();
-          usingFullFileTranslation = false;
-          subtitleEntries = null;
-          lastSentenceIndex = -1;
-          translateCurrentSubtitleFile();
-          buildMenu();
+        menu.item(`Translation Provider (${translationProviderLabel()})`, () => {
+          applyTranslationProvider(translationProvider === "google" ? "polyscript" : "google");
         })
       );
       menu.addItem(
@@ -6951,35 +7002,39 @@ connect(0);`;
       const providerRoot = menu.item(`Translation Provider (${translationProvider})`);
       providerRoot.addSubMenuItem(
         menu.item("Google Translate", () => {
-          var _a5;
-          translationProvider = "google";
-          if (preferences == null ? void 0 : preferences.set) {
-            preferences.set("translationProvider", "google");
-            (_a5 = preferences.sync) == null ? void 0 : _a5.call(preferences);
-          }
-          clearTranslationCaches();
-          usingFullFileTranslation = false;
-          subtitleEntries = null;
-          lastSentenceIndex = -1;
-          translateCurrentSubtitleFile();
-          buildMenu();
+          applyTranslationProvider("google");
         }, { selected: translationProvider === "google" })
       );
       providerRoot.addSubMenuItem(
         menu.item("Polyscript LLM", () => {
-          var _a5;
-          translationProvider = "polyscript";
-          if (preferences == null ? void 0 : preferences.set) {
-            preferences.set("translationProvider", "polyscript");
-            (_a5 = preferences.sync) == null ? void 0 : _a5.call(preferences);
-          }
-          clearTranslationCaches();
-          usingFullFileTranslation = false;
-          subtitleEntries = null;
-          lastSentenceIndex = -1;
-          translateCurrentSubtitleFile();
-          buildMenu();
+          applyTranslationProvider("polyscript");
         }, { selected: translationProvider === "polyscript" })
+      );
+      providerRoot.addSubMenuItem(
+        menu.item("Auto (Apple \u2192 Google \u2192 AI)", () => {
+          applyTranslationProvider("auto");
+        }, { selected: translationProvider === "auto" })
+      );
+      providerRoot.addSubMenuItem(
+        menu.item(appleTranslationMenuLabel(), () => {
+          applyTranslationProvider("apple");
+        }, { selected: translationProvider === "apple" })
+      );
+      providerRoot.addSubMenuItem(
+        menu.item("Check Apple Translation Support...", () => {
+          const caps = appleTranslationCapsCache ? appleTranslationCapsCache.value : null;
+          if (!caps) {
+            core.osd("POLYSCRIPT: Checking Apple Translation support...", 1500);
+          }
+          probeAppleTranslationCapabilities({ force: true }).then((result) => {
+            buildMenu();
+            if (!result.available) {
+              core.osd(`POLYSCRIPT: Apple translation unavailable \u2014 ${result.reason || "unknown reason"}`, 5e3);
+              return;
+            }
+            core.osd(`POLYSCRIPT: Apple translation supports ${result.languages.length} languages`, 3e3);
+          });
+        })
       );
       providerRoot.addSubMenuItem(
         menu.item("Set Polyscript Token...", () => {
@@ -7578,23 +7633,11 @@ connect(0);`;
     pumpTranslitSaveDueAt = Date.now() + 3e3;
   }
   loadPersistedTranslitCaches();
-  function currentTransliterationLang() {
-    try {
-      if (!usingNativeTargetSubs) {
-        const target = normalizeLangForSubtitleMatch(getEffectiveTargetLang() || "");
-        if (target) return target;
-      }
-      const track = getSelectedSubTrack();
-      const lang = normalizeLangForSubtitleMatch(
-        (track == null ? void 0 : track.lang) || (track == null ? void 0 : track.language) || getTrackLanguageHint(track) || ""
-      );
-      return lang || "auto";
-    } catch (_) {
-      return "auto";
-    }
+  function readingSourceLang() {
+    return normalizeLangForSubtitleMatch(getEffectiveTargetLang() || "");
   }
   function ensureTranslitCacheMatchesLanguage() {
-    const lang = String(currentTransliterationLang() || "");
+    const lang = String(readingSourceLang() || "");
     if (translitCacheLang === lang) return;
     if (translitCacheLang !== null) {
       console.log(`POLYSCRIPT: Reading language changed (${translitCacheLang} -> ${lang}); clearing cached readings.`);
@@ -7604,7 +7647,7 @@ connect(0);`;
     }
     translitCacheLang = lang;
   }
-  function isKoreanReadingLanguage(language = currentTransliterationLang()) {
+  function isKoreanReadingLanguage(language = readingSourceLang()) {
     const normalized = normalizeLangForSubtitleMatch(language || "");
     return normalized === "ko" || normalized.startsWith("ko-");
   }
@@ -7643,7 +7686,7 @@ connect(0);`;
         const base = String(polyscriptBaseUrl || DEFAULT_POLYSCRIPT_BASE_URL).replace(/\/+$/, "");
         const resp = await authedPost(`${base}/api/transcript/transliterate`, {
           headers: { "Content-Type": "application/json" },
-          data: { texts: wanted, source_lang: currentTransliterationLang() }
+          data: { texts: wanted, source_lang: readingSourceLang() }
         });
         const json = (resp == null ? void 0 : resp.data) && typeof resp.data === "object" ? resp.data : null;
         if ((resp == null ? void 0 : resp.statusCode) >= 200 && (resp == null ? void 0 : resp.statusCode) < 300 && json) {
@@ -7665,7 +7708,7 @@ connect(0);`;
       }
       for (const text of wanted) {
         try {
-          const url = `https://translate.googleapis.com/translate_a/single?client=${GOOGLE_TRANSLATE_CLIENT}&sl=${encodeURIComponent(currentTransliterationLang())}&tl=${encodeURIComponent(DICT_LANG)}&dt=rm&q=${encodeURIComponent(text)}`;
+          const url = `https://translate.googleapis.com/translate_a/single?client=${GOOGLE_TRANSLATE_CLIENT}&sl=${encodeURIComponent(readingSourceLang())}&tl=${encodeURIComponent(DICT_LANG)}&dt=rm&q=${encodeURIComponent(text)}`;
           const res = await safeHttpGet(url);
           const data = res.data;
           let translit = "";
@@ -8053,7 +8096,7 @@ connect(0);`;
         scheduleTranslitCacheSave();
         return;
       }
-      const url = `https://translate.googleapis.com/translate_a/single?client=${GOOGLE_TRANSLATE_CLIENT}&sl=${encodeURIComponent(currentTransliterationLang())}&tl=${encodeURIComponent(DICT_LANG)}&dt=t&dt=rm&dt=md&dt=ex&q=${encodeURIComponent(key)}`;
+      const url = `https://translate.googleapis.com/translate_a/single?client=${GOOGLE_TRANSLATE_CLIENT}&sl=${encodeURIComponent(readingSourceLang())}&tl=${encodeURIComponent(DICT_LANG)}&dt=t&dt=rm&dt=md&dt=ex&q=${encodeURIComponent(key)}`;
       const [translationResp, morphology] = await Promise.all([
         safeHttpGet(url),
         fetchMorphologyAssist(key)
@@ -8443,6 +8486,115 @@ Only output the transformed text, nothing else.`,
     const target = getSecondaryTargetLang();
     if (!target) return false;
     return normalizeSubtitleComparisonText(target) !== normalizeSubtitleComparisonText(getEffectiveTargetLang());
+  }
+  var APPLE_TRANSLATION_CAPS_TTL_MS = 5 * 60 * 1e3;
+  var appleTranslationCapsCache = null;
+  var appleTranslationStatusCache = /* @__PURE__ */ new Map();
+  var appleTranslationHintShownFor = "";
+  function unavailableAppleTranslationCaps(reason) {
+    return { available: false, sessionCapable: false, reason: String(reason || ""), languages: [] };
+  }
+  async function probeAppleTranslationCapabilities(options) {
+    var _a5, _b, _c, _d;
+    const force = !!(options && options.force);
+    const cached = appleTranslationCapsCache;
+    if (!force && cached && Date.now() - cached.at < APPLE_TRANSLATION_CAPS_TTL_MS) {
+      return cached.value;
+    }
+    let value = unavailableAppleTranslationCaps("Native helper unavailable.");
+    if (await ensureNativeHelperReady()) {
+      const settings = getTtsSettings();
+      try {
+        const resp = await safeHttpGet(`${settings.nativeBaseUrl}/translate-capabilities`, {
+          timeout: 4
+        });
+        if (!resp.statusCode || resp.statusCode < 400) {
+          value = {
+            available: !!((_a5 = resp.data) == null ? void 0 : _a5.available),
+            sessionCapable: !!((_b = resp.data) == null ? void 0 : _b.sessionCapable),
+            reason: ((_c = resp.data) == null ? void 0 : _c.reason) || "",
+            languages: Array.isArray((_d = resp.data) == null ? void 0 : _d.languages) ? resp.data.languages : []
+          };
+        }
+      } catch (e) {
+        value = unavailableAppleTranslationCaps(`Capability probe failed: ${e && e.message}`);
+      }
+    }
+    appleTranslationCapsCache = { at: Date.now(), value };
+    return value;
+  }
+  async function probeAppleTranslationStatus(from, to, options) {
+    const source = String(from || "").trim();
+    const target = String(to || "").trim();
+    if (!source || !target) return null;
+    const force = !!(options && options.force);
+    const key = `${source}>${target}`;
+    const cached = appleTranslationStatusCache.get(key);
+    if (!force && cached && Date.now() - cached.at < APPLE_TRANSLATION_CAPS_TTL_MS) {
+      return cached.value;
+    }
+    let value = null;
+    if (await ensureNativeHelperReady()) {
+      const settings = getTtsSettings();
+      try {
+        const resp = await safeHttpPost(`${settings.nativeBaseUrl}/translate-status`, {
+          headers: { "Content-Type": "application/json" },
+          data: { from: source, to: target },
+          timeout: 4
+        });
+        if (!resp.statusCode || resp.statusCode < 400) value = resp.data || null;
+      } catch {
+        value = null;
+      }
+    }
+    appleTranslationStatusCache.set(key, { at: Date.now(), value });
+    return value;
+  }
+  async function maybeHintAppleTranslationDownload(from, to) {
+    const caps = await probeAppleTranslationCapabilities();
+    if (!caps.available) return null;
+    const status = await probeAppleTranslationStatus(from, to);
+    if (!status || status.status !== "supported" || !status.needsDownload) return null;
+    const key = `${from}>${to}`;
+    if (appleTranslationHintShownFor === key) return status;
+    appleTranslationHintShownFor = key;
+    core.osd(`POLYSCRIPT: Enable ${status.resolvedTarget || to} in System Settings \u2192 General \u2192 Language & Region \u2192 Translation to use Apple translation`, 6e3);
+    return status;
+  }
+  function translationProviderLabel() {
+    switch (translationProvider) {
+      case "auto":
+        return "Auto";
+      case "apple":
+        return "Apple";
+      case "polyscript":
+        return "LLM";
+      default:
+        return "Google";
+    }
+  }
+  function appleTranslationMenuLabel() {
+    const caps = appleTranslationCapsCache && appleTranslationCapsCache.value;
+    if (!caps) return "Apple Translation";
+    if (!caps.available) return "Apple Translation (unavailable)";
+    if (!caps.sessionCapable) return "Apple Translation (needs macOS 26)";
+    return `Apple Translation (${caps.languages.length} languages)`;
+  }
+  function applyTranslationProvider(next) {
+    var _a5;
+    const normalized = normalizeTranslationProvider(next);
+    if (normalized === translationProvider) return;
+    translationProvider = normalized;
+    if (preferences == null ? void 0 : preferences.set) {
+      preferences.set("translationProvider", normalized);
+      (_a5 = preferences.sync) == null ? void 0 : _a5.call(preferences);
+    }
+    clearTranslationCaches();
+    usingFullFileTranslation = false;
+    subtitleEntries = null;
+    lastSentenceIndex = -1;
+    translateCurrentSubtitleFile();
+    buildMenu();
   }
   function shouldUseLlmTranslation(target) {
     const resolved = String(target || "").trim();
@@ -10256,7 +10408,51 @@ ${e.content}
     }
     return { entry: null, index: -1 };
   }
+  async function translateBatchApple(texts, targetLang2) {
+    var _a5;
+    if (!texts.length) return null;
+    const caps = await probeAppleTranslationCapabilities();
+    if (!caps.available || !caps.sessionCapable) {
+      console.log(`POLYSCRIPT: Apple translation skipped \u2014 available=${caps.available} sessionCapable=${caps.sessionCapable} ${caps.reason || ""}`);
+      return null;
+    }
+    if (!await ensureNativeHelperReady()) {
+      console.log("POLYSCRIPT: Apple translation skipped \u2014 native helper would not start");
+      return null;
+    }
+    const MAX_LINES_PER_REQUEST = 40;
+    const source = detectSegmentationLangForText(texts[0] || "") || "en";
+    const settings = getTtsSettings();
+    const results = [];
+    for (let start = 0; start < texts.length; start += MAX_LINES_PER_REQUEST) {
+      const chunk = texts.slice(start, start + MAX_LINES_PER_REQUEST);
+      try {
+        const resp = await safeHttpPost(`${settings.nativeBaseUrl}/translate`, {
+          headers: { "Content-Type": "application/json" },
+          data: { from: source, to: String(targetLang2 || "").trim(), texts: chunk },
+          // On-device, but still not instant. Give a chunk room to finish before giving up.
+          timeout: 20
+        });
+        if (resp.statusCode && resp.statusCode >= 400) return null;
+        const translations = (_a5 = resp.data) == null ? void 0 : _a5.translations;
+        if (!Array.isArray(translations) || translations.length !== chunk.length) return null;
+        results.push(...translations.map((value, i) => String(value != null ? value : chunk[i])));
+      } catch {
+        return null;
+      }
+    }
+    if (results.length !== texts.length) {
+      console.log(`POLYSCRIPT: Apple translation returned ${results.length}/${texts.length} lines; falling back`);
+      return null;
+    }
+    console.log(`POLYSCRIPT: Apple translated ${results.length} line(s) via native helper`);
+    return results;
+  }
   async function translateBatch(texts, targetLang2) {
+    if (translationProvider === "apple" || translationProvider === "auto") {
+      const viaApple = await translateBatchApple(texts, targetLang2);
+      if (viaApple) return viaApple;
+    }
     if (shouldUseLlmTranslation(targetLang2)) {
       return translateBatchLLM(texts, targetLang2);
     }
@@ -10286,6 +10482,9 @@ ${e.content}
     var _a5;
     const texts = entries.map((entry) => String((entry == null ? void 0 : entry.content) || "").replace(/\n/g, " <|ps_line|> "));
     if (!texts.length) return [];
+    if (translationProvider === "apple" || translationProvider === "auto") {
+      maybeHintAppleTranslationDownload(getSegmentationLang(), targetLang2);
+    }
     const viaLlm = shouldUseLlmTranslation(targetLang2);
     writeSubtitleDebugSnapshot("translate-prepared", { lines: texts.length, viaLlm, targetLang: targetLang2 });
     if (!viaLlm) {
@@ -10861,5 +11060,11 @@ ${e.content}
     registerSidebarHandlers();
     emitSidebarSettings();
     maybeAutoRefreshAiStatus(true);
+    if (typeof checkNativeHelper === "function") {
+      checkNativeHelper().then((running) => {
+        if (!running) return;
+        probeAppleTranslationCapabilities().then(() => buildMenu());
+      });
+    }
   });
 })();
