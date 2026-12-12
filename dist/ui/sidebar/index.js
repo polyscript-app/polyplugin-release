@@ -24274,7 +24274,7 @@
       ToggleRow,
       {
         title: "Segmentation",
-        subtitle: "Break lines into clickable words",
+        subtitle: "Makes reading easier by dividing unspaced scripts into words",
         enabled: !!settings.segmentationEnabled,
         onToggle: () => updateSetting("segmentationEnabled", !settings.segmentationEnabled),
         hint: "G"

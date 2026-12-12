@@ -990,6 +990,9 @@
   var showTransliteration = true;
   var translitCache = /* @__PURE__ */ new Map();
   var translitPending = /* @__PURE__ */ new Set();
+  var translitTokenUpgradeAttempted = /* @__PURE__ */ new Set();
+  var translitCharCache = /* @__PURE__ */ new Map();
+  var translitBackendFailureLogged = false;
   var translitPrefetchRunning = false;
   var lastLetterboxLogPct = null;
   var lastAnimatedCueToken = "";
@@ -2092,7 +2095,6 @@
         -webkit-backdrop-filter: ${settings.bgOpacity > 0 ? "blur(10px) saturate(1.3)" : "none"};
         backdrop-filter: ${settings.bgOpacity > 0 ? "blur(10px) saturate(1.3)" : "none"};
         border-radius: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.08);
         box-shadow: ${settings.bgOpacity > 0 ? "0 6px 24px rgba(0,0,0,0.35)" : "none"};
         padding: 8px 14px 10px;
         display: flex;
@@ -2172,7 +2174,9 @@
         line-height: 1.15;
         height: calc(${preset.translit} * 1.15);
         overflow: hidden;
-        margin-bottom: 2px;
+        /* No bottom margin: pill readings must share ruby rt's exact baseline, or
+           flat-only words (e.g. \u6211\u4EEC -> w\u01D2men) visibly float above their neighbours. */
+        margin-bottom: 0;
         font-weight: 500;
         opacity: 0.9;
         display: ${showTransliteration ? "block" : "none"};
@@ -7719,7 +7723,10 @@ connect(0);`;
         if (typeof v === "string" && v) translitCache.set(k, v);
       }
       for (const [k, v] of Object.entries(data.tokens || {})) {
-        if (Array.isArray(v) && v.length) translitTokensCache.set(k, v);
+        if (Array.isArray(v) && v.length) {
+          translitTokensCache.set(k, v);
+          indexTranslitTokens(v);
+        }
       }
       for (const [k, v] of Object.entries(data.dict || {})) {
         if (v && typeof v === "object" && !dictCache.has(k)) dictCache.set(k, v);
@@ -7768,6 +7775,8 @@ connect(0);`;
       translitCache.clear();
       translitTokensCache.clear();
       translitPending.clear();
+      translitTokenUpgradeAttempted.clear();
+      translitCharCache.clear();
     }
     translitCacheLang = lang;
   }
@@ -7790,6 +7799,7 @@ connect(0);`;
     }
   }
   async function fetchTransliterationBatch(texts) {
+    var _a5;
     ensureTranslitCacheMatchesLanguage();
     const wanted = Array.from(new Set((texts || []).map((t) => String(t || "")).filter(Boolean))).filter((t) => !translitTokensCache.has(t) && !translitPending.has(t)).slice(0, 40);
     if (!wanted.length) return;
@@ -7822,6 +7832,7 @@ connect(0);`;
                 if (tok && typeof tok.r === "string") tok.r = normalizeReadingCasing(tok.r, tok.t || text);
               });
               translitTokensCache.set(text, tokens);
+              indexTranslitTokens(tokens);
               anyStored = true;
             }
             if (reading) {
@@ -7831,7 +7842,15 @@ connect(0);`;
           });
           if (anyStored) return;
         }
-      } catch (_) {
+        if (!translitBackendFailureLogged) {
+          translitBackendFailureLogged = true;
+          console.log(`POLYSCRIPT: transliteration backend unavailable (status=${(_a5 = resp == null ? void 0 : resp.statusCode) != null ? _a5 : "none"}), Google fallback in use \u2014 sign in if this persists`);
+        }
+      } catch (backendError) {
+        if (!translitBackendFailureLogged) {
+          translitBackendFailureLogged = true;
+          console.log(`POLYSCRIPT: transliteration backend request failed (${String((backendError == null ? void 0 : backendError.message) || backendError)}), Google fallback in use`);
+        }
       }
       for (let start = 0; start < wanted.length; start += 4) {
         await Promise.all(wanted.slice(start, start + 4).map(async (text) => {
@@ -7924,6 +7943,22 @@ connect(0);`;
     if (syllables.length !== hanCount) return null;
     let i = 0;
     return chars.map((ch) => hanRe.test(ch) ? { t: ch, r: normalizeReadingCasing(syllables[i++], ch) } : { t: ch, r: "" });
+  }
+  function indexTranslitTokens(tokens) {
+    const hanRe = /[\u3400-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u;
+    for (const tok of tokens || []) {
+      const t = String((tok == null ? void 0 : tok.t) || "");
+      const r = String((tok == null ? void 0 : tok.r) || "").trim();
+      if (!r || Array.from(t).length !== 1 || !hanRe.test(t)) continue;
+      if (!translitCharCache.has(t)) translitCharCache.set(t, normalizeReadingCasing(r, t));
+    }
+  }
+  function tokensFromCharCache(segText) {
+    const hanRe = /[\u3400-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u;
+    const chars = Array.from(String(segText || ""));
+    if (!chars.length || !chars.some((ch) => hanRe.test(ch))) return null;
+    if (!chars.every((ch) => !hanRe.test(ch) || translitCharCache.has(ch))) return null;
+    return chars.map((ch) => hanRe.test(ch) ? { t: ch, r: translitCharCache.get(ch) } : { t: ch, r: "" });
   }
   function buildWordRubyHtml(word, tokens) {
     const list = Array.isArray(tokens) ? tokens : [];
@@ -9046,30 +9081,42 @@ Only output the transformed text, nothing else.`,
         if (shouldLookup(key) && !dictCache.has(key)) {
           wordsToTranslit.add(key);
         }
-        if (showTransliteration && (shouldTransliterate(segText) || !segmentationOn && segText.trim()) && !translitTokensCache.has(segText) && !translitCache.has(key)) {
+        const segHasHanEarly = /[\u3400-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u.test(segText);
+        const flatSynthOk = !segmentationOn && segHasHanEarly && cachedTranslit && syntheticTokensFromFlatUnits(segText, cachedTranslit);
+        const wantsTokenUpgrade = !segmentationOn && segHasHanEarly && cachedTranslit && !flatSynthOk && !translitTokenUpgradeAttempted.has(segText);
+        if (showTransliteration && (shouldTransliterate(segText) || !segmentationOn && segText.trim()) && !translitTokensCache.has(segText) && (!translitCache.has(key) || wantsTokenUpgrade)) {
+          if (translitCache.has(key)) translitTokenUpgradeAttempted.add(segText);
           segmentsToTranslit.add(segText);
         }
         const cachedTokens = translitTokensCache.get(key) || translitTokensCache.get(segText);
         const segHasHan = /[\u3400-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u.test(segText);
         const segIsHanWord = segHasHan && Array.from(segText).every((ch) => /[\u3400-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u.test(ch));
+        const effectiveTokens = cachedTokens || (segHasHan ? tokensFromCharCache(segText) : null);
         let wordRubyHtml = "";
-        if (showTransliteration && cachedTokens && (!segHasHan || !segmentationOn)) {
-          wordRubyHtml = buildWordRubyHtml(segText, cachedTokens);
+        if (showTransliteration && effectiveTokens) {
+          if (segmentationOn && segIsHanWord) {
+            const joined = effectiveTokens.map((t) => normalizeReadingCasing((t == null ? void 0 : t.r) || "", (t == null ? void 0 : t.t) || segText)).filter(Boolean).join("");
+            if (joined) {
+              wordRubyHtml = `<ruby>${escapeHtml(segText)}<rt>${escapeHtml(joined)}</rt></ruby>`;
+            }
+          } else {
+            wordRubyHtml = buildWordRubyHtml(segText, effectiveTokens);
+          }
         }
-        if (!wordRubyHtml && showTransliteration && !segmentationOn && segHasHan && cachedTranslit) {
-          const synthTokens = syntheticTokensFromFlatUnits(segText, cachedTranslit);
-          if (synthTokens) wordRubyHtml = buildWordRubyHtml(segText, synthTokens);
+        if (!wordRubyHtml && showTransliteration && cachedTranslit) {
+          const synthTokens = !segmentationOn && segHasHan ? syntheticTokensFromFlatUnits(segText, cachedTranslit) : null;
+          if (synthTokens) {
+            wordRubyHtml = buildWordRubyHtml(segText, synthTokens);
+          } else {
+            const flatReading = normalizeReadingCasing(cachedTranslit, segText);
+            const joinedFlat = segmentationOn && segIsHanWord ? flatReading.split(/\s+/).join("") : flatReading;
+            wordRubyHtml = `<ruby>${escapeHtml(segText)}<rt">${escapeHtml(joinedFlat)}</rt></ruby>`;
+          }
         }
-        let pillReading = "";
-        if (cachedTranslit) {
-          pillReading = normalizeReadingCasing(cachedTranslit, segText);
-        } else if (cachedTokens) {
-          pillReading = cachedTokens.map((t) => normalizeReadingCasing((t == null ? void 0 : t.r) || "", (t == null ? void 0 : t.t) || segText)).filter(Boolean).join(segmentationOn && segIsHanWord ? "" : " ");
+        if (!wordRubyHtml && showTransliteration && shouldTransliterate(segText)) {
+          wordRubyHtml = `<ruby>${escapeHtml(segText)}<rt style="visibility:hidden"> </rt></ruby>`;
         }
-        if (segmentationOn && segIsHanWord && pillReading) {
-          pillReading = pillReading.split(/\s+/).join("");
-        }
-        const translitHtml = showTransliteration && pillReading && !wordRubyHtml ? `<span class="ps-transliteration">${escapeHtml(pillReading)}</span>` : wordRubyHtml ? `<span class="ps-transliteration" style="display:none"></span>` : `<span class="ps-transliteration" style="visibility:hidden"> </span>`;
+        const translitHtml = `<span class="ps-transliteration" style="display:none"></span>`;
         const tooltipHtml = buildTooltipHtml(key, segText);
         const tooltip = tooltipHtml ? `<div class="ps-tooltip" onclick="event.stopPropagation();" onmousedown="event.stopPropagation();" onmouseup="event.stopPropagation();" onmouseenter="${keepOpenJs}" onmouseleave="${scheduleCloseJs}" onwheel="event.stopPropagation(); event.preventDefault(); this.scrollTop += event.deltaY;">${tooltipHtml}</div>` : "";
         const wordAttrs = `data-clickable data-word="${escapeHtml(segText)}" onclick="event.stopPropagation();" onmouseenter="${scheduleOpenJs} if (window.iina && window.iina.postMessage){window.iina.postMessage('ps:hover',{kind:'word',text:this.getAttribute('data-word')});} else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.iina){window.webkit.messageHandlers.iina.postMessage({name:'ps:hover',data:{kind:'word',text:this.getAttribute('data-word')}});} "`;
@@ -9098,7 +9145,7 @@ Only output the transformed text, nothing else.`,
       }).join("");
     }
     const positionStyle = getOverlayPositionStyle();
-    const cueAnimKey = lastRenderedCueToken || text;
+    const cueAnimKey = `${text}|${sourceLineText}`;
     const backdropEnterClass = cueAnimKey !== lastAnimatedCueToken ? " ps-enter" : "";
     lastAnimatedCueToken = cueAnimKey;
     overlay.setContent(`
