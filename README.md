@@ -36,6 +36,16 @@ npm run dev:watch
 
 `dev:watch` rebuilds, syncs, and restarts IINA on changes.
 
+## Error reporting
+
+There is deliberately no Sentry (or other crash-reporting) integration and no
+DSN config placeholder. IINA plugin JS has no environment-variable access and
+this plugin has no central error handler — failures are logged locally as
+`POLYSCRIPT-ERROR:` / `POLYSCRIPT-WARN:` console lines — so an empty-default
+DSN setting would be dead config that reports nothing. Add a real integration
+only together with the SDK, a consent/privacy decision, and a central handler
+that routes those log lines to it.
+
 Before testing the GitHub-distributed plugin, remove the local dev install:
 
 ```bash

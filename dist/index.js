@@ -996,6 +996,10 @@
   var translitPrefetchRunning = false;
   var lastLetterboxLogPct = null;
   var lastAnimatedCueToken = "";
+  var primaryOnlyHoldText = "";
+  var primaryOnlyHoldSince = 0;
+  var PRIMARY_ONLY_HOLD_MS = 250;
+  var dictRefreshBatchedCueToken = "";
   var dictCache = /* @__PURE__ */ new Map();
   var dictPending = /* @__PURE__ */ new Set();
   var wordInfoQueue = [];
@@ -1010,6 +1014,8 @@
   var lineTranslationGeneration = 0;
   var secondaryTranslationCache = /* @__PURE__ */ new Map();
   var secondaryTranslationPending = /* @__PURE__ */ new Set();
+  var secondaryTranslationGeneration = 0;
+  var nativeSecondaryLoadFailedKey = "";
   var exactTimelineTranslationGeneration = 0;
   var exactTimelineTranslationJobKey = "";
   var exactTimelineTranslationActive = false;
@@ -1067,7 +1073,7 @@
   var PER_CHAR_MS = 30;
   var MAX_MIN_SUB_DISPLAY_MS = 3500;
   var MAX_SUB_DISPLAY_MS = 8e3;
-  var FILE_TIMELINE_SUBTITLE_POLL_MS = 8;
+  var FILE_TIMELINE_SUBTITLE_POLL_MS = 40;
   var FILE_TIMELINE_SENTENCE_PAUSE_LEAD_MS = 120;
   var LIVE_SUBTITLE_POLL_MS = 100;
   var PREPARED_SUBTITLE_LLM_CONCURRENCY = 4;
@@ -2104,16 +2110,10 @@
         max-width: min(94vw, 1150px);
         pointer-events: auto;
       }
-      @keyframes ps-cue-in {
-        from { opacity: 0; transform: translateY(4px); }
-        to { opacity: 1; transform: translateY(0); }
-      }
-      .ps-backdrop.ps-enter {
-        animation: ps-cue-in 140ms ease-out;
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .ps-backdrop.ps-enter { animation: none; }
-      }
+      /* No entrance animation: a 140ms fade-from-transparent + slide on every
+         cue change read as flicker at normal dialogue pace (measured on
+         Beast Games S03E07: ~32 transitions/80s, each starting invisible).
+         Native subtitles swap instantly; so do these. */
       .ps-line {
         display: block;
         width: fit-content;
@@ -2147,7 +2147,7 @@
         position: relative;
         pointer-events: auto;
       }
-      /* Segmentation OFF: word containers remain for hover/dictionary interaction, but all
+      /* Space words OFF: word containers remain for hover/dictionary interaction, but all
          visual grouping is removed so the line reads as natural, unbroken subtitles. */
       .ps-container[data-segmentation="off"] .ps-word-container {
         margin: 0;
@@ -2425,6 +2425,11 @@
       .ps-muted { color: #aaa; }
     `);
   }
+  function clearSecondaryTranslationCache() {
+    secondaryTranslationCache.clear();
+    secondaryTranslationPending.clear();
+    secondaryTranslationGeneration += 1;
+  }
   function clearTranslationCaches() {
     translitCache.clear();
     translitPending.clear();
@@ -2434,8 +2439,7 @@
     lineTranslationPending.clear();
     lineTranslationQueue.length = 0;
     lineTranslationQueued.clear();
-    secondaryTranslationCache.clear();
-    secondaryTranslationPending.clear();
+    clearSecondaryTranslationCache();
     lineTranslationGeneration += 1;
     exactTimelineTranslationGeneration += 1;
     exactTimelineTranslationJobKey = "";
@@ -2479,12 +2483,18 @@
       }
     }
     if (pumpDictRefreshDueAt && now >= pumpDictRefreshDueAt) {
-      pumpDictRefreshDueAt = 0;
       try {
-        if (lastRenderedText && Date.now() - lastOverlayInteractionAt >= 320) {
+        if (!lastRenderedText) {
+          pumpDictRefreshDueAt = 0;
+        } else if (Date.now() - lastOverlayInteractionAt < 320) {
+          pumpDictRefreshDueAt = lastOverlayInteractionAt + 340;
+        } else {
+          pumpDictRefreshDueAt = 0;
+          dictRefreshBatchedCueToken = "";
           scheduleRender(lastRenderedText);
         }
       } catch (_) {
+        pumpDictRefreshDueAt = 0;
       }
     }
     if (pumpTranslitSaveDueAt && now >= pumpTranslitSaveDueAt) {
@@ -2538,13 +2548,12 @@
   }
   function scheduleDictionaryOverlayRefresh() {
     if (!lastRenderedText) return;
+    const cueToken = lastRenderedCueToken || lastRenderedText;
+    if (dictRefreshBatchedCueToken === cueToken) return;
+    dictRefreshBatchedCueToken = cueToken;
     const now = Date.now();
     const elapsed = now - lastOverlayInteractionAt;
-    if (elapsed >= 320) {
-      scheduleRender(lastRenderedText);
-      return;
-    }
-    pumpDictRefreshDueAt = now + (340 - elapsed);
+    pumpDictRefreshDueAt = now + Math.max(340 - elapsed, 250);
   }
   function enqueueWordInfo(word) {
     const key = normalizeWord(word);
@@ -2900,6 +2909,28 @@
     const candidate = pickBestSourceSubtitleTrack(tracks, void 0, { honorSelected: false });
     return candidate && typeof candidate.id === "number" ? candidate : null;
   }
+  var nativeSecondaryTrackCache = { key: "", track: null };
+  function findNativeSecondaryTrack() {
+    const target = getSecondaryTargetLang();
+    if (!target) return null;
+    const primary = getSelectedSubTrack();
+    const primaryId = primary && typeof primary.id === "number" ? primary.id : null;
+    const tracks = listSubtitleTracks();
+    const key = `${target}|${primaryId}|${tracks.map((t) => `${t.id}:${t.lang || t.language || ""}`).join(",")}`;
+    if (nativeSecondaryTrackCache.key === key) return nativeSecondaryTrackCache.track;
+    const matches = tracks.filter(
+      (track2) => track2.id !== primaryId && langMatchesTarget(getTrackLanguageHint(track2), target)
+    );
+    const candidate = matches.length ? pickBestSourceSubtitleTrack(matches, target, { honorSelected: false }) : null;
+    const track = candidate && typeof candidate.id === "number" ? candidate : null;
+    nativeSecondaryTrackCache = { key, track };
+    if (!track) void probeAmbiguousSubtitleTracks("native-secondary-missing");
+    return track;
+  }
+  function nativeSecondaryLoadFailed(track) {
+    if (!track || typeof track.id !== "number" || !nativeSecondaryLoadFailedKey) return false;
+    return nativeSecondaryLoadFailedKey === `${track.id}:${String(getVideoPath() || "").trim()}`;
+  }
   function syncSourceSubtitleTrack() {
     const shouldShowSource = polyscriptEnabled && (showSourceSubtitles || !!getSecondaryTargetLang());
     if (!shouldShowSource) {
@@ -2914,7 +2945,15 @@
     if (hasExactSubtitleTimeline()) {
       void ensureSourceSubtitleEntries().then((ok) => {
         if (ok && lastRenderedText) {
-          scheduleRender(lastRenderedText);
+          const timePos = typeof mpv.getNumber === "function" ? mpv.getNumber("time-pos") : null;
+          const nativeText = findNativeSecondaryTrack() ? getSynchronizedSourceSubtitleText({
+            activeEntry: subtitleEntries && typeof timePos === "number" ? findEntryAtTime(subtitleEntries, timePos * 1e3, lastActiveSubtitleIndex) : null,
+            timeMs: typeof timePos === "number" ? timePos * 1e3 : null
+          }) : "";
+          scheduleRender(lastRenderedText, {
+            sourceText: nativeText ? getDistinctSecondarySubtitleText(nativeText, lastRenderedText) : lastRenderedSourceText,
+            cueToken: subLastDisplayedCueToken
+          });
         }
         if (ok && (subtitleEntries == null ? void 0 : subtitleEntries.length)) {
           emitTranscriptEntries();
@@ -2925,7 +2964,8 @@
       safeSetBoolean("secondary-sub-visibility", false);
       return;
     }
-    if (!usingFullFileTranslation && !usingNativeTargetSubs) {
+    const nativeSecondaryTrack = findNativeSecondaryTrack();
+    if (!usingFullFileTranslation && !usingNativeTargetSubs && !nativeSecondaryTrack) {
       sourceSubtitleEntries = null;
       sourceSubtitleEntriesSourceKey = "";
       lastSourceSubtitleIndex = -1;
@@ -2936,7 +2976,10 @@
     const primaryTrack = getSelectedSubTrack();
     const primaryId = primaryTrack && typeof primaryTrack.id === "number" ? primaryTrack.id : null;
     let desiredSecondaryId = null;
-    if (lastSourceSubId != null && lastSourceSubId !== primaryId) {
+    if (nativeSecondaryTrack) {
+      desiredSecondaryId = nativeSecondaryTrack.id;
+      lastSourceSubId = nativeSecondaryTrack.id;
+    } else if (lastSourceSubId != null && lastSourceSubId !== primaryId) {
       desiredSecondaryId = lastSourceSubId;
     } else {
       const candidate = pickSecondarySourceTrack(primaryId);
@@ -2951,7 +2994,10 @@
       return;
     }
     setSecondarySubtitleTrack(desiredSecondaryId);
-    safeSetBoolean("secondary-sub-visibility", true);
+    safeSetBoolean(
+      "secondary-sub-visibility",
+      !(overlayLoaded && getSecondaryTargetLang())
+    );
   }
   function shouldHideNativeSubtitleRendering() {
     return polyscriptEnabled && overlayLoaded && hideNativeSubtitleRendering && !hasExactSubtitleTimeline() && (usingFullFileTranslation && !!(subtitleEntries == null ? void 0 : subtitleEntries.length) || usingNativeTargetSubs && !!(subtitleEntries == null ? void 0 : subtitleEntries.length) || false);
@@ -5205,7 +5251,7 @@ connect(0);`;
     const url = `${settings.nativeBaseUrl}/${endpoint}`;
     if ((utils == null ? void 0 : utils.exec) && file) {
       if (settings.nativeAutoStart) {
-        startNativeHelper();
+        await ensureNativeHelperReady();
       }
       const tmpPath = `/tmp/polyscript_tts_${Date.now()}_${Math.floor(Math.random() * 1e6)}.json`;
       try {
@@ -5452,8 +5498,7 @@ connect(0);`;
         secondaryTargetLang = String(value || "").trim();
         (_a5 = preferences == null ? void 0 : preferences.set) == null ? void 0 : _a5.call(preferences, "secondaryTargetLang", secondaryTargetLang);
         (_b = preferences == null ? void 0 : preferences.sync) == null ? void 0 : _b.call(preferences);
-        secondaryTranslationCache.clear();
-        secondaryTranslationPending.clear();
+        clearSecondaryTranslationCache();
         if (lastRenderedText) {
           scheduleRender(lastRenderedText, {
             sourceText: getCachedSecondarySubtitleText(lastOriginalSourceText || lastOriginalText, lastRenderedText),
@@ -6915,8 +6960,7 @@ connect(0);`;
           secondaryTargetLang = "";
           (_a5 = preferences == null ? void 0 : preferences.set) == null ? void 0 : _a5.call(preferences, "secondaryTargetLang", "");
           (_b = preferences == null ? void 0 : preferences.sync) == null ? void 0 : _b.call(preferences);
-          secondaryTranslationCache.clear();
-          secondaryTranslationPending.clear();
+          clearSecondaryTranslationCache();
           if (lastRenderedText) {
             scheduleRender(lastRenderedText, { sourceText: "", cueToken: subLastDisplayedCueToken });
           }
@@ -6931,8 +6975,7 @@ connect(0);`;
             secondaryTargetLang = code;
             (_a5 = preferences == null ? void 0 : preferences.set) == null ? void 0 : _a5.call(preferences, "secondaryTargetLang", secondaryTargetLang);
             (_b = preferences == null ? void 0 : preferences.sync) == null ? void 0 : _b.call(preferences);
-            secondaryTranslationCache.clear();
-            secondaryTranslationPending.clear();
+            clearSecondaryTranslationCache();
             emitSidebarSettings({ skipAutoAiRefresh: true });
             buildMenu();
           }, { selected: normalizeSubtitleTargetLang(secondaryTargetLang) === code })
@@ -7071,7 +7114,7 @@ connect(0);`;
       );
       appearanceRoot.addSubMenuItem(
         menu.item(
-          `Segmentation (${isSegmentationEnabled() ? "On" : "Off"})`,
+          `Space words (${isSegmentationEnabled() ? "On" : "Off"})`,
           () => {
             var _a5, _b;
             const next = !isSegmentationEnabled();
@@ -7543,14 +7586,21 @@ connect(0);`;
     const source = String(sourceText || "").trim();
     const key = getSecondaryTranslationCacheKey(source, target);
     if (!key || secondaryTranslationCache.has(key) || secondaryTranslationPending.has(key)) return;
+    const nativeTrack = findNativeSecondaryTrack();
+    if (nativeTrack && !nativeSecondaryLoadFailed(nativeTrack)) return;
+    const generation = secondaryTranslationGeneration;
     secondaryTranslationPending.add(key);
     translateText(source, target).then((translated) => {
+      if (generation !== secondaryTranslationGeneration) return;
       const text = String(translated || "").trim();
       secondaryTranslationCache.set(key, text || source);
     }).catch(() => {
+      if (generation !== secondaryTranslationGeneration) return;
       secondaryTranslationCache.set(key, source);
     }).finally(() => {
-      secondaryTranslationPending.delete(key);
+      if (generation === secondaryTranslationGeneration) {
+        secondaryTranslationPending.delete(key);
+      }
     }).then(() => {
       maybeScheduleRenderForCompletedSecondary();
     });
@@ -7572,6 +7622,8 @@ connect(0);`;
     const target = getSecondaryTargetLang();
     if (!target || !Array.isArray(subtitleEntries) || !subtitleEntries.length) return false;
     if (normalizeSubtitleComparisonText(target) === normalizeSubtitleComparisonText(getEffectiveTargetLang())) return false;
+    const nativeTrack = findNativeSecondaryTrack();
+    if (nativeTrack && !nativeSecondaryLoadFailed(nativeTrack)) return false;
     if (!Number.isFinite(Number(anchorIndex)) || anchorIndex < 0 || anchorIndex >= subtitleEntries.length) return false;
     const start = Math.max(0, Number(anchorIndex) - 2);
     const end = Math.min(subtitleEntries.length, Number(anchorIndex) + count);
@@ -7584,24 +7636,31 @@ connect(0);`;
       batch.push({ key, source });
     }
     if (!batch.length) return true;
+    const generation = secondaryTranslationGeneration;
     try {
       const texts = batch.map((item) => item.source.replace(/\n/g, " <|ps_line|> "));
       const translated = await translateBatch(texts, target);
-      batch.forEach((item, index) => {
-        const restored = restoreLineBreaks(translated[index]).trim();
-        secondaryTranslationCache.set(item.key, restored || item.source);
-      });
+      if (generation === secondaryTranslationGeneration) {
+        batch.forEach((item, index) => {
+          const restored = restoreLineBreaks(translated[index]).trim();
+          secondaryTranslationCache.set(item.key, restored || item.source);
+        });
+      }
       return true;
     } catch (error) {
-      batch.forEach((item) => {
-        secondaryTranslationCache.set(item.key, item.source);
-      });
+      if (generation === secondaryTranslationGeneration) {
+        batch.forEach((item) => {
+          secondaryTranslationCache.set(item.key, item.source);
+        });
+      }
       console.log(`POLYSCRIPT-WARN: Secondary subtitle prefetch failed: ${String((error == null ? void 0 : error.message) || error)}`);
       return false;
     } finally {
-      batch.forEach((item) => {
-        secondaryTranslationPending.delete(item.key);
-      });
+      if (generation === secondaryTranslationGeneration) {
+        batch.forEach((item) => {
+          secondaryTranslationPending.delete(item.key);
+        });
+      }
       maybeScheduleRenderForCompletedSecondary();
     }
   }
@@ -7908,7 +7967,7 @@ connect(0);`;
         for (const seg of segmentText(line, lang, true)) {
           const segText = seg.text || "";
           if (!seg.isWord || !segText.trim()) continue;
-          if (!shouldTransliterate(segText) && isSegmentationEnabled()) continue;
+          if (!shouldTransliterate(segText)) continue;
           if (translitTokensCache.has(segText) || translitCache.has(normalizeWord(segText))) continue;
           segs.add(segText);
           if (segs.size >= 240) break;
@@ -8334,7 +8393,11 @@ connect(0);`;
   function buildTooltipHtml(wordKey, displayWord) {
     var _a5;
     const info = dictCache.get(wordKey);
-    if (!info) return "";
+    if (!info) {
+      const headerWord2 = String(displayWord || wordKey || "").trim();
+      if (!headerWord2) return "";
+      return `<div class="ps-dict-word">${escapeHtml(headerWord2)}</div><div class="ps-dict-translation">\u2026</div>`;
+    }
     const parts = [];
     const headerWord = String(displayWord || wordKey || "").trim();
     if (headerWord) {
@@ -8915,17 +8978,40 @@ Only output the transformed text, nothing else.`,
     return await translateTextViaPreferredProvider(text, target);
   }
   function getSynchronizedSourceSubtitleText({ activeEntry = null, timeMs = null } = {}) {
-    var _a5;
+    var _a5, _b, _c;
     if (!showSourceSubtitles && !getSecondaryTargetLang() || !hasExactSubtitleTimeline()) return "";
     if (usingFullFileTranslation && (activeEntry == null ? void 0 : activeEntry.entry)) {
-      const indexedSource = typeof activeEntry.index === "number" ? String(((_a5 = sourceSubtitleEntries == null ? void 0 : sourceSubtitleEntries[activeEntry.index]) == null ? void 0 : _a5.content) || "").trim() : "";
-      if (indexedSource) return indexedSource;
-      const directSource = String(activeEntry.entry.sourceContent || "").trim();
-      if (directSource) return directSource;
+      const indexAligned = String(sourceSubtitleEntriesSourceKey || "").startsWith("translated:");
+      if (indexAligned) {
+        const indexedSource = typeof activeEntry.index === "number" ? String(((_a5 = sourceSubtitleEntries == null ? void 0 : sourceSubtitleEntries[activeEntry.index]) == null ? void 0 : _a5.content) || "").trim() : "";
+        if (indexedSource) return indexedSource;
+        const directSource = String(activeEntry.entry.sourceContent || "").trim();
+        if (directSource) return directSource;
+      } else if (!Array.isArray(sourceSubtitleEntries) || !sourceSubtitleEntries.length) {
+        const directSource = String(activeEntry.entry.sourceContent || "").trim();
+        if (directSource) return directSource;
+      }
     }
-    if (!Array.isArray(sourceSubtitleEntries) || !sourceSubtitleEntries.length || !Number.isFinite(Number(timeMs))) {
+    if (!Array.isArray(sourceSubtitleEntries) || !sourceSubtitleEntries.length) {
       return "";
     }
+    const primaryStart = Number((_b = activeEntry == null ? void 0 : activeEntry.entry) == null ? void 0 : _b.startMs);
+    const primaryEnd = Number((_c = activeEntry == null ? void 0 : activeEntry.entry) == null ? void 0 : _c.endMs);
+    if (Number.isFinite(primaryStart) && Number.isFinite(primaryEnd) && primaryEnd > primaryStart) {
+      const joined = [];
+      for (const entry of sourceSubtitleEntries) {
+        const start = Number(entry == null ? void 0 : entry.startMs);
+        const end = Number(entry == null ? void 0 : entry.endMs);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+        if (end <= primaryStart) continue;
+        if (start >= primaryEnd) break;
+        const text = String(entry.content || "").trim();
+        if (text && joined[joined.length - 1] !== text) joined.push(text);
+      }
+      if (joined.length) return joined.join("\n");
+      return "";
+    }
+    if (!Number.isFinite(Number(timeMs))) return "";
     const sourceMatch = findEntryAtTime(sourceSubtitleEntries, Number(timeMs), lastSourceSubtitleIndex);
     if (sourceMatch == null ? void 0 : sourceMatch.entry) {
       lastSourceSubtitleIndex = sourceMatch.index;
@@ -8949,11 +9035,7 @@ Only output the transformed text, nothing else.`,
         String(currentText || "")
       ]);
     }
-    return JSON.stringify([
-      "live",
-      String(currentText || ""),
-      Number.isFinite(Number(timeMs)) ? Math.round(Number(timeMs) / 100) : ""
-    ]);
+    return JSON.stringify(["live", String(currentText || "")]);
   }
   function normalizeSubtitleComparisonText(text) {
     return String(text || "").replace(/\\n|\\N/g, "\n").replace(/\s+/g, " ").trim().toLowerCase();
@@ -8968,13 +9050,45 @@ Only output the transformed text, nothing else.`,
     if (!exactEntry) {
       const currentText2 = String(rawCurrentText || "");
       const plainCurrentText = stripSubtitleFormatting(currentText2);
-      const secondaryState2 = getSecondarySubtitleState(plainCurrentText, plainCurrentText);
-      if (plainCurrentText && getSecondaryTargetLang()) {
+      const secondaryTarget2 = getSecondaryTargetLang();
+      const selectedTrack = getSelectedSubTrack();
+      const verbatimLiveSource = !!secondaryTarget2 && !!plainCurrentText.trim() && langMatchesTarget(getTrackLanguageHint(selectedTrack), secondaryTarget2);
+      const nativeSecondaryTrack2 = verbatimLiveSource ? null : findNativeSecondaryTrack();
+      if (verbatimLiveSource || nativeSecondaryTrack2) {
+        let nativeText = "";
+        if (verbatimLiveSource) {
+          nativeText = plainCurrentText;
+        } else {
+          const secondarySid = typeof mpv.getString === "function" ? Number(mpv.getString("secondary-sid")) : NaN;
+          if (secondarySid === nativeSecondaryTrack2.id) {
+            nativeText = stripSubtitleFormatting(
+              typeof mpv.getString === "function" ? mpv.getString("secondary-sub-text") || "" : ""
+            );
+          } else {
+            syncSourceSubtitleTrack();
+          }
+        }
+        return {
+          currentText: currentText2,
+          sourceText: getDistinctSecondarySubtitleText(nativeText, plainCurrentText),
+          secondarySourceText: "",
+          cueToken: buildSubtitleCueToken({
+            exactTimelineMode: false,
+            activeEntry,
+            currentText: plainCurrentText,
+            sourceText: nativeText,
+            timeMs
+          }),
+          hasRenderableCue: !!plainCurrentText.trim()
+        };
+      }
+      const secondaryState = getSecondarySubtitleState(plainCurrentText, plainCurrentText);
+      if (plainCurrentText && secondaryTarget2) {
         ensureSecondarySubtitleTranslation(plainCurrentText);
       }
       return {
         currentText: currentText2,
-        sourceText: secondaryState2.text,
+        sourceText: secondaryState.text,
         secondarySourceText: plainCurrentText,
         cueToken: buildSubtitleCueToken({
           exactTimelineMode: false,
@@ -8983,10 +9097,11 @@ Only output the transformed text, nothing else.`,
           sourceText: plainCurrentText,
           timeMs
         }),
-        hasRenderableCue: !!plainCurrentText.trim() && isSecondarySubtitleSatisfied(secondaryState2)
+        hasRenderableCue: !!plainCurrentText.trim() && isSecondarySubtitleSatisfied(secondaryState)
       };
     }
-    const sourceText = getSynchronizedSourceSubtitleText({ activeEntry, timeMs }) || String(exactEntry.sourceContent || "").trim();
+    const synchronizedSourceText = getSynchronizedSourceSubtitleText({ activeEntry, timeMs });
+    const sourceText = synchronizedSourceText || String(exactEntry.sourceContent || "").trim();
     const entryContent = String(exactEntry.content || "").trim();
     const sourceContent = String(exactEntry.sourceContent || "").trim();
     let currentText = "";
@@ -9004,10 +9119,33 @@ Only output the transformed text, nothing else.`,
       }
     }
     const cueSourceText = sourceContent || entryContent;
-    const secondarySourceText = usingNativeTargetSubs ? cueSourceText || sourceText : cueSourceText;
-    const secondaryState = getSecondarySubtitleState(secondarySourceText, currentText);
-    const renderSourceText = secondaryState.text || (!secondaryState.required && showSourceSubtitles ? getDistinctSecondarySubtitleText(sourceText, currentText) : "");
-    const hasRenderableCue = primaryReady && !!currentText && isSecondarySubtitleSatisfied(secondaryState);
+    const secondaryTarget = getSecondaryTargetLang();
+    const sourceTrackForVerbatim = usingFullFileTranslation ? lastSourceSubId != null ? getSubtitleTrackById(lastSourceSubId) : null : !usingNativeTargetSubs ? getSelectedSubTrack() : null;
+    const verbatimSource = !!secondaryTarget && !!cueSourceText && langMatchesTarget(getTrackLanguageHint(sourceTrackForVerbatim), secondaryTarget);
+    const nativeSecondaryTrack = verbatimSource ? null : findNativeSecondaryTrack();
+    const nativeSecondaryUsable = !!nativeSecondaryTrack && !nativeSecondaryLoadFailed(nativeSecondaryTrack);
+    let secondarySourceText = cueSourceText;
+    let renderSourceText = "";
+    let secondarySatisfied = true;
+    if (verbatimSource) {
+      secondarySourceText = "";
+      renderSourceText = getDistinctSecondarySubtitleText(cueSourceText, currentText);
+    } else if (nativeSecondaryUsable) {
+      secondarySourceText = "";
+      const nativeEntriesLoaded = usingFullFileTranslation || Array.isArray(sourceSubtitleEntries) && sourceSubtitleEntries.length > 0 && lastSourceSubId === nativeSecondaryTrack.id;
+      if (nativeEntriesLoaded) {
+        renderSourceText = getDistinctSecondarySubtitleText(synchronizedSourceText, currentText);
+      } else {
+        void ensureSourceSubtitleEntries().catch(() => {
+        });
+        renderSourceText = "";
+      }
+    } else {
+      const secondaryState = getSecondarySubtitleState(secondarySourceText, currentText);
+      renderSourceText = secondaryState.text || (!secondaryState.required && showSourceSubtitles ? getDistinctSecondarySubtitleText(sourceText, currentText) : "");
+      secondarySatisfied = isSecondarySubtitleSatisfied(secondaryState);
+    }
+    const hasRenderableCue = primaryReady && !!currentText && secondarySatisfied;
     const cueToken = buildSubtitleCueToken({
       exactTimelineMode: true,
       activeEntry,
@@ -9024,6 +9162,23 @@ Only output the transformed text, nothing else.`,
     };
   }
   function renderCuePairOrPrimaryOnly(text, sourceText) {
+    if (sourceText || !hasSecondaryOverlayRequirement()) {
+      primaryOnlyHoldText = "";
+      primaryOnlyHoldSince = 0;
+      if (renderSubtitleOverlay(text, sourceText)) return true;
+      return renderSubtitleOverlay(text, "", { forcePrimaryOnly: true });
+    }
+    if (lastRenderedText && lastRenderedText !== text) {
+      const now = Date.now();
+      if (primaryOnlyHoldText !== text) {
+        primaryOnlyHoldText = text;
+        primaryOnlyHoldSince = now;
+        return false;
+      }
+      if (now - primaryOnlyHoldSince < PRIMARY_ONLY_HOLD_MS) return false;
+    }
+    primaryOnlyHoldText = "";
+    primaryOnlyHoldSince = 0;
     if (renderSubtitleOverlay(text, sourceText)) return true;
     return renderSubtitleOverlay(text, "", { forcePrimaryOnly: true });
   }
@@ -9082,9 +9237,9 @@ Only output the transformed text, nothing else.`,
           wordsToTranslit.add(key);
         }
         const segHasHanEarly = /[\u3400-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u.test(segText);
-        const flatSynthOk = !segmentationOn && segHasHanEarly && cachedTranslit && syntheticTokensFromFlatUnits(segText, cachedTranslit);
-        const wantsTokenUpgrade = !segmentationOn && segHasHanEarly && cachedTranslit && !flatSynthOk && !translitTokenUpgradeAttempted.has(segText);
-        if (showTransliteration && (shouldTransliterate(segText) || !segmentationOn && segText.trim()) && !translitTokensCache.has(segText) && (!translitCache.has(key) || wantsTokenUpgrade)) {
+        const flatSynthOk = segHasHanEarly && cachedTranslit && syntheticTokensFromFlatUnits(segText, cachedTranslit);
+        const wantsTokenUpgrade = segHasHanEarly && cachedTranslit && !flatSynthOk && !translitTokenUpgradeAttempted.has(segText);
+        if (showTransliteration && (shouldTransliterate(segText) || segText.trim()) && !translitTokensCache.has(segText) && (!translitCache.has(key) || wantsTokenUpgrade)) {
           if (translitCache.has(key)) translitTokenUpgradeAttempted.add(segText);
           segmentsToTranslit.add(segText);
         }
@@ -9094,23 +9249,16 @@ Only output the transformed text, nothing else.`,
         const effectiveTokens = cachedTokens || (segHasHan ? tokensFromCharCache(segText) : null);
         let wordRubyHtml = "";
         if (showTransliteration && effectiveTokens) {
-          if (segmentationOn && segIsHanWord) {
-            const joined = effectiveTokens.map((t) => normalizeReadingCasing((t == null ? void 0 : t.r) || "", (t == null ? void 0 : t.t) || segText)).filter(Boolean).join("");
-            if (joined) {
-              wordRubyHtml = `<ruby>${escapeHtml(segText)}<rt>${escapeHtml(joined)}</rt></ruby>`;
-            }
-          } else {
-            wordRubyHtml = buildWordRubyHtml(segText, effectiveTokens);
-          }
+          wordRubyHtml = buildWordRubyHtml(segText, effectiveTokens);
         }
         if (!wordRubyHtml && showTransliteration && cachedTranslit) {
-          const synthTokens = !segmentationOn && segHasHan ? syntheticTokensFromFlatUnits(segText, cachedTranslit) : null;
+          const synthTokens = segHasHan ? syntheticTokensFromFlatUnits(segText, cachedTranslit) : null;
           if (synthTokens) {
             wordRubyHtml = buildWordRubyHtml(segText, synthTokens);
           } else {
             const flatReading = normalizeReadingCasing(cachedTranslit, segText);
-            const joinedFlat = segmentationOn && segIsHanWord ? flatReading.split(/\s+/).join("") : flatReading;
-            wordRubyHtml = `<ruby>${escapeHtml(segText)}<rt">${escapeHtml(joinedFlat)}</rt></ruby>`;
+            const joinedFlat = flatReading;
+            wordRubyHtml = `<ruby>${escapeHtml(segText)}<rt>${escapeHtml(joinedFlat)}</rt></ruby>`;
           }
         }
         if (!wordRubyHtml && showTransliteration && shouldTransliterate(segText)) {
@@ -9145,8 +9293,8 @@ Only output the transformed text, nothing else.`,
       }).join("");
     }
     const positionStyle = getOverlayPositionStyle();
-    const cueAnimKey = `${text}|${sourceLineText}`;
-    const backdropEnterClass = cueAnimKey !== lastAnimatedCueToken ? " ps-enter" : "";
+    const cueAnimKey = text;
+    const backdropEnterClass = "";
     lastAnimatedCueToken = cueAnimKey;
     overlay.setContent(`
     <div class="ps-container" data-segmentation="${isSegmentationEnabled() ? "on" : "off"}" style="${positionStyle}" onclick="${dismissAllPopupsJs}">
@@ -9207,6 +9355,7 @@ Only output the transformed text, nothing else.`,
           lastOverlayInteractionAt = Date.now();
           if (payload.kind === "word") {
             lastHoverWord = payload.text || "";
+            if (lastHoverWord) enqueueWordInfo(lastHoverWord);
           } else if (payload.kind === "line") {
             lastHoverLine = payload.text || "";
           }
@@ -9381,6 +9530,10 @@ Only output the transformed text, nothing else.`,
             }
           }
         } else {
+          if (overlayLoaded && hasRenderableCue && subLastDisplayedSub && (usingFullFileTranslation || usingNativeTargetSubs || exactTimelineMode) && lastSourceOverlayText !== lastRenderedSourceText) {
+            lastOriginalSourceText = lastSourceOverlayText;
+            renderCuePairOrPrimaryOnly(currentText, lastSourceOverlayText);
+          }
           if (overlayLoaded && hasRenderableCue && !subLastDisplayedSub) {
             if (usingFullFileTranslation || usingNativeTargetSubs || exactTimelineMode) {
               subLastDisplayedSub = renderCuePairOrPrimaryOnly(currentText, lastSourceOverlayText) ? currentText : null;
@@ -9433,20 +9586,15 @@ Only output the transformed text, nothing else.`,
     }
   }
   var cachedTrackList = null;
-  var cachedTrackListAt = 0;
-  var TRACK_LIST_CACHE_MS = 1500;
   function invalidateTrackListCache() {
     cachedTrackList = null;
-    cachedTrackListAt = 0;
   }
   function readTrackList() {
-    const now = Date.now();
-    if (cachedTrackList && now - cachedTrackListAt < TRACK_LIST_CACHE_MS) return cachedTrackList;
+    if (cachedTrackList) return cachedTrackList;
     try {
       const tracks = typeof mpv.getNative === "function" ? mpv.getNative("track-list") : null;
-      if (Array.isArray(tracks)) {
+      if (Array.isArray(tracks) && tracks.length) {
         cachedTrackList = tracks;
-        cachedTrackListAt = now;
         return tracks;
       }
     } catch (_) {
@@ -9457,13 +9605,14 @@ Only output the transformed text, nothing else.`,
     try {
       const tracks = readTrackList();
       if (Array.isArray(tracks)) {
-        const selected = tracks.find((t) => t.type === "sub" && t.selected);
-        if (selected) return selected;
         const sid = typeof (mpv == null ? void 0 : mpv.getString) === "function" ? String(mpv.getString("sid") || "") : "";
         const sidNumber = Number(sid);
-        if (Number.isFinite(sidNumber)) {
-          return tracks.find((t) => t.type === "sub" && Number(t.id) === sidNumber) || null;
+        if (sid && Number.isFinite(sidNumber)) {
+          const bySid = tracks.find((t) => t.type === "sub" && Number(t.id) === sidNumber);
+          if (bySid) return bySid;
         }
+        const selected = tracks.find((t) => t.type === "sub" && t.selected);
+        if (selected) return selected;
       }
     } catch {
     }
@@ -9634,11 +9783,75 @@ Only output the transformed text, nothing else.`,
     nld: "nl",
     dut: "nl",
     nor: "no-family",
+    nb: "no",
+    nn: "no",
     nob: "no-family",
     nno: "no-family",
     fil: "fil",
     tgl: "fil",
-    lat: "la"
+    lat: "la",
+    ces: "cs",
+    cze: "cs",
+    dan: "da",
+    fin: "fi",
+    hun: "hu",
+    pol: "pl",
+    tur: "tr",
+    ukr: "uk",
+    vie: "vi",
+    tha: "th",
+    ind: "id",
+    msa: "ms",
+    may: "ms",
+    ron: "ro",
+    rum: "ro",
+    bul: "bg",
+    hrv: "hr",
+    srp: "sr",
+    slk: "sk",
+    slo: "sk",
+    slv: "sl",
+    est: "et",
+    lav: "lv",
+    lit: "lt",
+    kat: "ka",
+    geo: "ka",
+    urd: "ur",
+    tam: "ta",
+    tel: "te",
+    mal: "ml",
+    kan: "kn",
+    guj: "gu",
+    mar: "mr",
+    pan: "pa",
+    ben: "bn",
+    eus: "eu",
+    baq: "eu",
+    cat: "ca",
+    glg: "gl",
+    swe: "sv",
+    isl: "is",
+    ice: "is",
+    mkd: "mk",
+    mac: "mk",
+    sqi: "sq",
+    alb: "sq",
+    hye: "hy",
+    arm: "hy",
+    aze: "az",
+    bel: "be",
+    bos: "bs",
+    mya: "my",
+    bur: "my",
+    khm: "km",
+    lao: "lo",
+    mon: "mn",
+    nep: "ne",
+    sin: "si",
+    amh: "am",
+    hbs: "sr",
+    yue: "yue",
+    cmn: "zh"
   };
   function normalizeLangForSubtitleMatch(code) {
     const raw = String(code || "").trim().toLowerCase().replace(/_/g, "-");
@@ -9664,7 +9877,8 @@ Only output the transformed text, nothing else.`,
   function normalizeBaseLang(langCode) {
     const normalized = normalizeLangForSubtitleMatch(langCode);
     if (!normalized) return "";
-    if (normalized === "zh-hans" || normalized === "zh-hant" || normalized === "no-family" || normalized === "fil") {
+    if (normalized === "no-family") return "no";
+    if (normalized === "zh-hans" || normalized === "zh-hant" || normalized === "fil") {
       return normalized;
     }
     return normalized.split(/[-_]/)[0];
@@ -9678,36 +9892,15 @@ Only output the transformed text, nothing else.`,
     if (requested.startsWith(available + "-")) return true;
     return normalizeBaseLang(available) === normalizeBaseLang(requested);
   }
-  function getLanguageSearchTokens(value) {
-    const tokens = /* @__PURE__ */ new Set();
-    const raw = String(value || "").trim();
-    if (!raw) return tokens;
-    const resolvedCode = resolveLanguageInput(raw);
-    const normalizedCode = normalizeLangForSubtitleMatch(resolvedCode || raw);
-    const baseCode = normalizeBaseLang(normalizedCode);
-    const displayName = resolvedCode ? getLangLabel(resolvedCode) : "";
-    [raw, resolvedCode, normalizedCode, baseCode, displayName].forEach((candidate) => {
-      const normalized = String(candidate || "").trim().toLowerCase();
-      if (normalized) tokens.add(normalized);
-    });
-    return tokens;
-  }
   function findNativeTargetTrack(target) {
     const tracks = listSubtitleTracks();
-    const targetTokens = getLanguageSearchTokens(target);
-    for (const track of tracks) {
-      const lang = track.lang || track.language || "";
-      if (langMatchesTarget(lang, target)) {
-        return track;
-      }
-      const title = String(track.title || "").toLowerCase().trim();
-      if (!title) continue;
-      const standaloneLabel = title.replace(/^[\[\(\{\s]+|[\]\)\}\s]+$/g, "").trim();
-      if ([...targetTokens].some((token) => token && standaloneLabel === token)) {
-        return track;
-      }
+    const matches = tracks.filter((track) => langMatchesTarget(getTrackLanguageHint(track), target));
+    if (!matches.length) {
+      void probeAmbiguousSubtitleTracks("native-target-missing");
+      return null;
     }
-    return null;
+    const candidate = pickBestSourceSubtitleTrack(matches, target, { honorSelected: false });
+    return candidate && typeof candidate.id === "number" ? candidate : matches[0];
   }
   function primeSubtitleEntriesForSelectedTrack(reason = "selected-track", options = {}) {
     clearSubtitleEntriesState();
@@ -9798,21 +9991,354 @@ Only output the transformed text, nothing else.`,
   }
   var LANGUAGE_ROUTING_MATRIX = { "en": ["de", "nl", "no", "sv", "es", "fr", "da", "en"], "es": ["pt", "fr", "it", "en", "gl", "ca", "de"], "fr": ["es", "pt", "it", "en", "de", "ca", "ru"], "de": ["en", "nl", "no", "da", "sv", "ru", "fr"], "it": ["es", "fr", "pt", "en", "de", "ca", "ru"], "pt": ["es", "fr", "it", "en", "gl", "ca", "de"], "ru": ["uk", "pl", "en", "cs", "de", "es", "fr"], "ja": ["en", "de", "zh", "fr", "ko", "es", "ru"], "ko": ["en", "ja", "de", "zh", "ru", "es", "fr"], "zh": ["en", "de", "es", "ru", "fr", "ja", "pt"], "ar": ["he", "en", "es", "fr", "de", "ru", "it"], "hi": ["ur", "en", "de", "es", "ru", "fr", "pt"], "bn": ["en", "de", "ru", "fr", "es", "hi", "nl"], "tr": ["en", "de", "es", "fr", "ja", "ru", "he"], "pl": ["ru", "cs", "uk", "en", "de", "es", "fr"], "nl": ["de", "en", "no", "sv", "es", "da", "fr"], "sv": ["en", "de", "da", "no", "nl", "ru", "es"], "da": ["en", "de", "sv", "no", "nl", "ru", "fr"], "no": ["en", "de", "da", "sv", "nl", "ru", "es"], "fi": ["en", "es", "ru", "de", "fr", "pt", "it"], "cs": ["ru", "pl", "en", "uk", "de", "es", "fr"], "el": ["en", "es", "de", "ru", "fr", "it", "pt"], "he": ["en", "es", "fr", "de", "ru", "pt", "it"], "hu": ["fi", "en", "de", "es", "fr", "ru", "pt"], "ro": ["es", "fr", "it", "pt", "en", "de", "ru"], "th": ["en", "fr", "es", "de", "ru", "he", "pt"], "vi": ["en", "fr", "es", "de", "ru", "he", "pt"], "id": ["ms", "en", "fr", "es", "de", "ru", "he"], "ms": ["id", "en", "fr", "es", "de", "ru", "he"], "uk": ["ru", "pl", "en", "de", "cs", "fr", "es"], "bg": ["ru", "en", "pl", "uk", "es", "de", "cs"], "hr": ["ru", "en", "pl", "uk", "de", "es", "cs"], "sr": ["ru", "en", "pl", "uk", "de", "es", "cs"], "sk": ["ru", "cs", "pl", "en", "uk", "de", "es"], "sl": ["ru", "pl", "en", "uk", "cs", "de", "es"], "et": ["fi", "en", "es", "de", "ru", "fr", "pt"], "lv": ["ru", "en", "de", "pl", "uk", "fr", "cs"], "lt": ["ru", "en", "pl", "cs", "de", "uk", "es"], "ka": ["en", "de", "es", "fr", "ru", "nl", "pt"], "ur": ["hi", "en", "es", "de", "ru", "fr", "pt"], "ta": ["en", "de", "ja", "es", "fr", "ru", "zh"], "te": ["en", "de", "ja", "es", "fr", "ru", "zh"], "ml": ["en", "ja", "de", "zh", "ru", "fr", "es"], "kn": ["en", "ja", "de", "es", "fr", "ru", "zh"], "gu": ["hi", "en", "de", "es", "ru", "fr", "it"], "mr": ["en", "de", "fr", "hi", "ru", "es", "nl"], "pa": ["en", "de", "ru", "es", "fr", "hi", "pl"], "af": ["de", "en", "nl", "no", "fr", "sv", "da"], "ca": ["es", "pt", "fr", "it", "en", "gl", "de"], "eu": ["en", "es", "fr", "de", "ru", "he", "pt"], "gl": ["es", "pt", "fr", "it", "en", "ca", "de"], "la": ["it", "es", "pt", "fr", "en", "de", "ru"], "tl": ["en", "es", "fr", "ru", "ms", "de", "pt"], "iw": ["he", "en", "es", "fr", "de", "ru", "pt"], "jw": ["ms", "en", "id", "fr", "de", "es", "ru"], "lzh": ["zh", "ja", "ko", "en", "de", "es", "ru"] };
   LANGUAGE_ROUTING_MATRIX.grc = ["es", "en", "la", "el", "it", "fr", "de"];
-  function getTrackLanguageHint(track) {
-    const direct = String((track == null ? void 0 : track.lang) || (track == null ? void 0 : track.language) || "").trim();
-    if (direct) return direct;
-    const title = String((track == null ? void 0 : track.title) || "").trim();
-    if (!title) return "";
-    const titleTokens = title.toLowerCase().split(/[^a-z\u00c0-\u024f\u0370-\u03ff]+/u).filter(Boolean);
-    const titleTokenSet = new Set(titleTokens);
-    for (const [code, name] of Object.entries(GOOGLE_TRANSLATE_LANGS)) {
-      const normalizedCode = normalizeBaseLang(code);
-      const normalizedName = String(name || "").toLowerCase();
-      if (titleTokenSet.has(String(code).toLowerCase()) || titleTokenSet.has(normalizedCode) || titleTokenSet.has(normalizedName)) {
-        return code;
+  var TRACK_TITLE_LANGUAGE_NAMES = {
+    en: ["english", "american english", "british english"],
+    cs: ["czech", "\u010De\u0161tina", "cestina", "\u010Desky", "cesky"],
+    fr: ["french", "fran\xE7ais", "francais", "fran\xE7ais canadien", "francais canadien"],
+    es: ["spanish", "espa\xF1ol", "espanol", "castellano"],
+    de: ["german", "deutsch"],
+    pt: ["portuguese", "portugu\xEAs", "portugues", "portugu\xEAs europeu", "portugu\xEAs brasileiro"],
+    it: ["italian", "italiano"],
+    nl: ["dutch", "nederlands", "flemish", "vlaams"],
+    pl: ["polish", "polski"],
+    ru: ["russian", "\u0440\u0443\u0441\u0441\u043A\u0438\u0439"],
+    uk: ["ukrainian", "\u0443\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u0430"],
+    zh: ["chinese", "\u4E2D\u6587", "\u7B80\u4F53\u4E2D\u6587", "\u7E41\u9AD4\u4E2D\u6587", "\u7B80\u4F53", "\u7E41\u9AD4", "\u6C49\u8BED", "\u6F22\u8A9E", "mandarin", "\u666E\u901A\u8BDD"],
+    ja: ["japanese", "\u65E5\u672C\u8A9E"],
+    ko: ["korean", "\uD55C\uAD6D\uC5B4"],
+    ar: ["arabic", "\u0627\u0644\u0639\u0631\u0628\u064A\u0629"],
+    hi: ["hindi", "\u0939\u093F\u0928\u094D\u0926\u0940"],
+    tr: ["turkish", "t\xFCrk\xE7e", "turkce"],
+    sv: ["swedish", "svenska"],
+    da: ["danish", "dansk"],
+    no: ["norwegian", "norsk", "norsk bokm\xE5l", "bokm\xE5l", "nynorsk"],
+    fi: ["finnish", "suomi"],
+    hu: ["hungarian", "magyar"],
+    ro: ["romanian", "rom\xE2n\u0103", "romana"],
+    bg: ["bulgarian", "\u0431\u044A\u043B\u0433\u0430\u0440\u0441\u043A\u0438"],
+    hr: ["croatian", "hrvatski"],
+    sr: ["serbian", "\u0441\u0440\u043F\u0441\u043A\u0438", "srpski"],
+    sk: ["slovak", "sloven\u010Dina", "slovencina"],
+    sl: ["slovenian", "sloven\u0161\u010Dina", "slovenscina"],
+    et: ["estonian", "eesti"],
+    lv: ["latvian", "latvie\u0161u", "latviesu"],
+    lt: ["lithuanian", "lietuvi\u0173", "lietuviu"],
+    el: ["greek", "\u03B5\u03BB\u03BB\u03B7\u03BD\u03B9\u03BA\u03AC"],
+    he: ["hebrew", "\u05E2\u05D1\u05E8\u05D9\u05EA"],
+    fa: ["persian", "\u0641\u0627\u0631\u0633\u06CC", "farsi"],
+    th: ["thai", "\u0E44\u0E17\u0E22"],
+    vi: ["vietnamese", "ti\u1EBFng vi\u1EC7t", "tieng viet"],
+    id: ["indonesian", "indonesia", "bahasa indonesia"],
+    ms: ["malay", "melayu", "bahasa melayu"],
+    ca: ["catalan", "catal\xE0", "catala"],
+    eu: ["basque", "euskara"],
+    gl: ["galician", "galego"],
+    fil: ["filipino", "tagalog"],
+    bn: ["bengali", "\u09AC\u09BE\u0982\u09B2\u09BE"],
+    ta: ["tamil", "\u0BA4\u0BAE\u0BBF\u0BB4\u0BCD"],
+    te: ["telugu", "\u0C24\u0C46\u0C32\u0C41\u0C17\u0C41"],
+    ml: ["malayalam", "\u0D2E\u0D32\u0D2F\u0D3E\u0D33\u0D02"],
+    kn: ["kannada", "\u0C95\u0CA8\u0CCD\u0CA8\u0CA1"],
+    gu: ["gujarati", "\u0A97\u0AC1\u0A9C\u0AB0\u0ABE\u0AA4\u0AC0"],
+    mr: ["marathi", "\u092E\u0930\u093E\u0920\u0940"],
+    pa: ["punjabi", "\u0A2A\u0A70\u0A1C\u0A3E\u0A2C\u0A40"],
+    ur: ["urdu", "\u0627\u0631\u062F\u0648"],
+    ne: ["nepali", "\u0928\u0947\u092A\u093E\u0932\u0940"],
+    ka: ["georgian", "\u10E5\u10D0\u10E0\u10D7\u10E3\u10DA\u10D8"],
+    hy: ["armenian", "\u0570\u0561\u0575\u0565\u0580\u0565\u0576"],
+    az: ["azerbaijani", "az\u0259rbaycan"],
+    be: ["belarusian", "\u0431\u0435\u043B\u0430\u0440\u0443\u0441\u043A\u0430\u044F"],
+    bs: ["bosnian", "bosanski"],
+    mk: ["macedonian", "\u043C\u0430\u043A\u0435\u0434\u043E\u043D\u0441\u043A\u0438"],
+    sq: ["albanian", "shqip"],
+    is: ["icelandic", "\xEDslenska", "islenska"],
+    ga: ["irish", "gaeilge"],
+    cy: ["welsh", "cymraeg"],
+    la: ["latin", "latina"]
+  };
+  function foldTrackTitle(value) {
+    return String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  }
+  function parseTrackTitleLanguages(title) {
+    const raw = String(title || "").trim().toLowerCase();
+    if (!raw) return [];
+    const folded = foldTrackTitle(raw);
+    const found = [];
+    const claim = (lang, index) => {
+      if (index >= 0 && !found.some((f) => f.lang === lang)) found.push({ lang, index });
+    };
+    for (const [lang, names] of Object.entries(TRACK_TITLE_LANGUAGE_NAMES)) {
+      for (const name of names) {
+        const needle = foldTrackTitle(name);
+        let idx = folded.indexOf(needle);
+        while (idx >= 0) {
+          const before = idx === 0 ? "" : folded[idx - 1];
+          const after = folded[idx + needle.length] || "";
+          const latinEdge = /[a-z]/.test(needle[0]);
+          if (!latinEdge || !/[a-z]/.test(before) && !/[a-z]/.test(after)) break;
+          idx = folded.indexOf(needle, idx + 1);
+        }
+        if (idx >= 0) {
+          claim(lang, idx);
+          break;
+        }
       }
     }
-    return "";
+    const tokens = folded.split(/[^a-z]+/).filter(Boolean);
+    const qualifiers = /* @__PURE__ */ new Set(["sdh", "cc", "forced", "full", "hi", "subs", "subtitles", "subtitle"]);
+    const codeOf = (token) => {
+      const code = normalizeBaseLang(token);
+      if (!code || code === "no-family") return "";
+      if (token.length === 3 && !NATIVE_SUBTITLE_LANG_ALIASES[token] && !TRACK_TITLE_LANGUAGE_NAMES[token]) return "";
+      if (!TRACK_TITLE_LANGUAGE_NAMES[code]) return "";
+      if (!(token === code || NATIVE_SUBTITLE_LANG_ALIASES[token])) return "";
+      return code;
+    };
+    const labelOnly = tokens.length > 0 && tokens.length <= 4 && tokens.every((t) => qualifiers.has(t) || codeOf(t));
+    for (const token of tokens) {
+      const code = codeOf(token);
+      if (!code) continue;
+      if (token.length === 3 || labelOnly) claim(code, folded.indexOf(token));
+    }
+    return found.sort((a, b) => a.index - b.index).map((f) => f.lang);
+  }
+  var trackContentLanguageByKey = /* @__PURE__ */ new Map();
+  var trackContentProbePromise = null;
+  var trackContentProbeDoneKeys = /* @__PURE__ */ new Set();
+  function trackContentKey(track) {
+    const external = String((track == null ? void 0 : track["external-filename"]) || (track == null ? void 0 : track["external_filename"]) || "");
+    return `${String(getVideoPath() || "")}|${track == null ? void 0 : track.id}|${external}`;
+  }
+  function getTrackContentLanguage(track) {
+    if (!track || typeof track.id !== "number") return null;
+    return trackContentLanguageByKey.get(trackContentKey(track)) || null;
+  }
+  function getTrackLanguageHint(track) {
+    if (!track) return "";
+    const content = getTrackContentLanguage(track);
+    if (content) return content.pureLang || "";
+    const direct = String(track.lang || track.language || "").trim();
+    const titleLangs = parseTrackTitleLanguages(track.title);
+    if (titleLangs.length > 1) return "";
+    if (direct) {
+      const directBase = normalizeBaseLang(direct);
+      if (titleLangs.length === 1 && directBase && normalizeBaseLang(titleLangs[0]) !== directBase) return "";
+      return direct;
+    }
+    return titleLangs[0] || "";
+  }
+  function trackLanguageLabelIsAmbiguous(track) {
+    if (!track || getTrackContentLanguage(track)) return false;
+    const titleLangs = parseTrackTitleLanguages(track.title);
+    if (titleLangs.length > 1) return true;
+    const direct = String(track.lang || track.language || "").trim();
+    if (direct && titleLangs.length === 1 && normalizeBaseLang(titleLangs[0]) !== normalizeBaseLang(direct)) return true;
+    return false;
+  }
+  var SUBTITLE_STOPWORDS = {
+    en: "the and you that was for are with his they this have from one had not but what all were when your can said there use each which she how their will other about out many then them these so some her would make like him into time has look two more go see no way could people my than first been call who oil its now find long down day did get come made may part i am is it of to a in",
+    es: "el la los las un una unos unas de del en y o que es se no por con para como m\xE1s pero sus le ya este s\xED porque esta entre cuando muy sin sobre tambi\xE9n me hasta hay donde quien desde todo nos durante uno ni contra eso ante ellos esto m\xED antes algunos qu\xE9 unos yo otro otras otra \xE9l tanto esa estos mucho quienes nada muchos cual poco ella estar estas algunas algo nosotros mi mis t\xFA te ti tu tus ellas nosotras vosotros vosotras os m\xEDo m\xEDa",
+    fr: "le la les un une des de du au aux en et ou que qui est se ne pas pour avec dans sur plus par ce il elle nous vous ils elles je tu on mais comme tout faire son sa ses leur leurs \xEAtre avoir \xE9t\xE9 suis es sommes sont ai as a avons avez ont y lui m\xEAme aussi tr\xE8s bien peut cette ces cet mon ma mes ton ta tes notre nos votre vos",
+    de: "der die das den dem des ein eine einen einem einer eines und oder aber ist sind war waren ich du er sie es wir ihr sie nicht mit von zu in im am an auf f\xFCr als auch so wie bei nach aus \xFCber unter vor durch um wenn dann noch nur schon mehr sehr kann muss will soll habe hast hat haben sein meine deine seine ihre unsere eure dieser diese dieses jedem alle alles etwas nichts man da hier dort wo was wer wen wem",
+    pt: "o a os as um uma uns umas de do da dos das em no na nos nas por pelo pela pelos pelas para com sem que e ou mas se n\xE3o como mais muito j\xE1 eu voc\xEA ele ela n\xF3s eles elas meu minha seu sua nosso nossa este esta isso esse essa aquele aquela quando onde quem porque tamb\xE9m s\xF3 at\xE9 depois antes entre sobre",
+    it: "il lo la i gli le un uno una di del della dei delle in nel nella con per tra fra che e o ma se non come pi\xF9 molto gi\xE0 io tu lui lei noi voi loro mio mia suo sua nostro vostra questo questa quello quella quando dove chi perch\xE9 anche solo fino dopo prima tra sopra sotto",
+    nl: "de het een van ik te dat die in een hij het niet zijn is wel aan met als voor had er maar om hem door over ze bij ook tot je mij uit der daar haar naar heb hoe heeft hebben deze aan mijn hun dit zo door over ze bij ook",
+    cs: "a i o u v ve s se z ze k ke do na je jsou byl byla bylo byli jsem jsi jsme jste nen\xED to ten ta ty tohle tento tato toto tak jak ale nebo kdy\u017E proto\u017Ee aby a\u017E u\u017E je\u0161t\u011B tak\xE9 velmi m\u016F\u017Ee mus\xED chce m\xE1m m\xE1\u0161 m\xE1 m\xE1me m\xE1te maj\xED pro p\u0159i po p\u0159ed pod nad mezi bez od za",
+    sk: "a i o u v vo s so z zo k ku do na je s\xFA bol bola bolo boli som si sme ste nie je to ten t\xE1 tie toto tento t\xE1to tak ako ale alebo ke\u010F preto\u017Ee aby a\u017E u\u017E e\u0161te tie\u017E ve\u013Emi m\xF4\u017Ee mus\xED chce m\xE1m m\xE1\u0161 m\xE1 m\xE1me m\xE1te maj\xFA pre pri po pred pod nad medzi bez od za",
+    pl: "i a o u w we z ze do na jest s\u0105 by\u0142 by\u0142a by\u0142o byli jestem jeste\u015B jeste\u015Bmy jeste\u015Bcie nie to ten ta ci te to tak jak ale lub gdy poniewa\u017C aby a\u017C ju\u017C jeszcze tak\u017Ce bardzo mo\u017Ce musi chce mam masz ma mamy macie maj\u0105 dla przy po przed pod nad mi\u0119dzy bez od za si\u0119",
+    hr: "i a o u v s sa z do na je su bio bila bilo bili sam si smo ste nije to taj ta ti to ovaj ova ovo tako kako ali ili kad jer da bi do ve\u0107 jo\u0161 tako\u0111er vrlo mo\u017Ee mora \u017Eeli imam ima\u0161 ima imamo imate imaju za pri po pred pod nad me\u0111u bez od",
+    sl: "in a o u v s z do na je so bil bila bilo bili sem si smo ste ni to ta ti to ta tako kako ampak ali ko ker da bi do \u017Ee \u0161e tudi zelo lahko mora \u017Eeli imam ima\u0161 ima imamo imate imajo za pri po pred pod nad med brez od se",
+    tr: "bir ve bu da de ne \xE7ok i\xE7in gibi daha en hi\xE7 kadar sonra \xF6nce ben sen o biz siz onlar benim senin onun bizim sizin onlar\u0131n ne neden nas\u0131l kim kime kimi nerede ne zaman ama fakat ancak \xE7\xFCnk\xFC e\u011Fer hem ya veya ile mi m\u0131 mu m\xFC",
+    id: "yang dan di ke dari ini itu dengan untuk tidak ada akan saya kamu dia kami kita mereka bisa sudah juga atau tetapi karena jika saat ketika lebih sangat hanya saja lagi masih harus ingin mau tahu",
+    ms: "yang dan di ke dari ini itu dengan untuk tidak ada akan saya awak dia kami kita mereka boleh sudah juga atau tetapi kerana jika apabila lebih sangat hanya sahaja lagi masih harus ingin mahu tahu",
+    vi: "v\xE0 c\u1EE7a l\xE0 trong m\u1ED9t c\xF3 kh\xF4ng ng\u01B0\u1EDDi \u0111\u01B0\u1EE3c cho v\u1EDBi c\xE1c n\xE0y \u0111\xE3 t\xF4i b\u1EA1n anh ch\u1ECB em ch\xFAng h\u1ECD khi n\u1EBFu nh\u01B0 nh\u01B0ng v\xEC \u0111\u1EC3 t\u1EEB \u0111\u1EBFn c\u0169ng r\u1EA5t ch\u1EC9 c\xF2n l\u1EA1i ph\u1EA3i mu\u1ED1n bi\u1EBFt",
+    da: "og det at i en jeg hun han som p\xE5 de med han af til er var mig sig men et har om vi min havde ham hun nu over da fra du ud sin dem os op man hans hvor eller hvad skal selv her alle vil blev kunne ind n\xE5r v\xE6re dog noget ville jo deres efter ned skulle denne end dette mit ogs\xE5 under have dag kunne hende over meget siden denne",
+    sv: "och det att i en jag hon han som p\xE5 den med var sig f\xF6r s\xE5 till \xE4r men ett om hade de av icke mig du henne d\xE5 sin nu har inte hans hennes d\xE4r min man ej vid kunde skulle fr\xE5n ut n\xE4r efter upp vi dem vara vad \xF6ver \xE4n dig kan sina h\xE4r ha mot alla under n\xE5gon eller allt mycket sedan ju denna sj\xE4lv detta \xE5t utan varit hur ingen mitt ni bli blev oss din dessa n\xE5gra deras blir mina samma vilken er s\xE5dan v\xE5r blivit dess inom mellan s\xE5dant varf\xF6r varje vilka ditt vem vilket sitta s\xE5dana vart dina vars v\xE5rt v\xE5ra ert era vilkas",
+    no: "og det at i en jeg hun han som p\xE5 den med var seg for s\xE5 til er men et om hadde de av ikke meg du henne da sin n\xE5 har hans hennes der min man ei ved kunne skulle fra ut n\xE5r etter opp vi dem v\xE6re hva over enn deg kan sine her ha mot alle under noen eller alt mye siden jo denne selv dette \xE5t uten v\xE6rt hvordan ingen mitt ni bli ble oss din disse noen deres blir mine samme hvilken er slik v\xE5r blitt dess innen mellom slikt hvorfor hver hvilke ditt hvem hvilket sitte slike hvor dine vars v\xE5rt v\xE5re ert deres vilkas",
+    fi: "ja on se ett\xE4 ei kun niin kuin mutta ovat oli olen olet olemme olette olla t\xE4m\xE4 n\xE4m\xE4 tuo nuo joka jotka mik\xE4 mitk\xE4 kuka ketk\xE4 miss\xE4 mist\xE4 mihin milloin miten miksi jos koska vaikka jotta kunnes ennen j\xE4lkeen my\xF6s viel\xE4 vain jo nyt sitten hyvin paljon v\xE4h\xE4n enemm\xE4n eniten voi t\xE4ytyy haluaa",
+    hu: "a az \xE9s hogy nem van volt meg el is de mint egy \xE9n te \u0151 mi ti \u0151k ez az ezt azt ami aki ahol amikor hogyan mi\xE9rt ha mert b\xE1r hogy am\xEDg el\u0151tt ut\xE1n is m\xE9g csak m\xE1r most azt\xE1n nagyon sok kev\xE9s t\xF6bb legt\xF6bb lehet kell akar",
+    ro: "\u0219i cel care de la \xEEn un o pe cu pentru este sunt fost fi eu tu el ea noi voi ei ele acest aceasta ace\u0219ti aceste acel aceea c\xE2nd unde cum de ce dac\u0103 pentru c\u0103 de\u0219i p\xE2n\u0103 \xEEnainte dup\u0103 de asemenea \xEEnc\u0103 doar deja acum apoi foarte mult pu\u021Bin mai cel mai poate trebuie vrea",
+    ca: "i el la els les un una uns unes de del en a amb per que \xE9s se no com m\xE9s per\xF2 els se ja aquest s\xED perqu\xE8 aquesta entre quan molt sense sobre tamb\xE9 em fins hi ha on qui des de tot nosaltres durant un ni contra aix\xF2 abans alguns qu\xE8 jo altre altres altra ell tant aquesta aquests molt qui res molts qual poc ella estar aquestes algunes alguna nosaltres meu meva teu teva seu seva nostre nostra vostre vostra",
+    fil: "ang ng sa ay na at ito iyon ako ikaw siya kami tayo kayo sila hindi oo para kung kapag dahil pero o at saka rin din lang pa ba naman kasi nga pala talaga"
+  };
+  function classifySubtitleLineLanguage(text) {
+    const value = String(text || "").replace(/\[[^\]]*\]/g, " ").trim();
+    if (!value) return "";
+    const counts = {};
+    const bump = (lang, n) => {
+      counts[lang] = (counts[lang] || 0) + n;
+    };
+    bump("ja", (value.match(/[぀-ヿ]/g) || []).length * 2);
+    bump("ko", (value.match(/[가-힯]/g) || []).length * 2);
+    bump("zh", (value.match(/[一-鿿]/g) || []).length * 2);
+    bump("th", (value.match(/[฀-๿]/g) || []).length * 2);
+    bump("lo", (value.match(/[຀-໿]/g) || []).length * 2);
+    bump("km", (value.match(/[ក-៿]/g) || []).length * 2);
+    bump("my", (value.match(/[က-႟]/g) || []).length * 2);
+    bump("he", (value.match(/[֐-׿]/g) || []).length * 2);
+    bump("ar", (value.match(/[؀-ۿ]/g) || []).length * 2);
+    bump("el", (value.match(/[Ͱ-Ͽ]/g) || []).length * 2);
+    bump("hy", (value.match(/[԰-֏]/g) || []).length * 2);
+    bump("ka", (value.match(/[Ⴀ-ჿ]/g) || []).length * 2);
+    bump("hi", (value.match(/[ऀ-ॿ]/g) || []).length * 2);
+    bump("bn", (value.match(/[ঀ-৿]/g) || []).length * 2);
+    bump("ta", (value.match(/[஀-௿]/g) || []).length * 2);
+    bump("te", (value.match(/[ఀ-౿]/g) || []).length * 2);
+    bump("kn", (value.match(/[ಀ-೿]/g) || []).length * 2);
+    bump("ml", (value.match(/[ഀ-ൿ]/g) || []).length * 2);
+    bump("gu", (value.match(/[઀-૿]/g) || []).length * 2);
+    bump("pa", (value.match(/[਀-੿]/g) || []).length * 2);
+    const cyrillic = (value.match(/[Ѐ-ӿ]/g) || []).length;
+    if (cyrillic) {
+      if (/[іїєґІЇЄҐ]/.test(value)) bump("uk", cyrillic * 2);
+      else if (/[ђћџЂЋЏ]/.test(value)) bump("sr", cyrillic * 2);
+      else if (/[ѓќЃЌ]/.test(value)) bump("mk", cyrillic * 2);
+      else if (/[ўЎ]/.test(value)) bump("be", cyrillic * 2);
+      else bump("ru", cyrillic * 2);
+    }
+    const scriptBest = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    if (scriptBest && scriptBest[1] >= 4) return scriptBest[0];
+    const lower = value.toLowerCase();
+    const words = lower.split(/[^a-zà-öø-ÿā-ž']+/u).filter(Boolean);
+    if (words.length < 2) return "";
+    const scores = {};
+    for (const [lang, list] of Object.entries(SUBTITLE_STOPWORDS)) {
+      const set = new Set(list.split(" "));
+      let score = 0;
+      for (const w of words) if (set.has(w)) score += 1;
+      if (score) scores[lang] = score;
+    }
+    const diacritics = [
+      ["cs", /[řěůďťň]/g],
+      ["sk", /[ľäô]/g],
+      ["pl", /[łżźąę]/g],
+      ["hr", /[ćđ]/g],
+      ["tr", /[ıİğş]/g],
+      ["vi", /[ăâêôơưđ]/g],
+      ["es", /[ñ¡¿]/g],
+      ["pt", /[ãõ]/g],
+      ["ro", /[șț]/g]
+    ];
+    for (const [lang, re] of diacritics) {
+      const n = (lower.match(re) || []).length;
+      if (n) scores[lang] = (scores[lang] || 0) + n * 1.5;
+    }
+    const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+    if (!ranked.length || ranked[0][1] < 2) return "";
+    if (ranked[1] && ranked[0][1] < ranked[1][1] * 1.3) return "";
+    return ranked[0][0];
+  }
+  function detectTrackContentLanguage(texts) {
+    const units = [];
+    for (const text of texts || []) {
+      for (const line of String(text || "").split(/\n+/)) {
+        const trimmed = line.trim();
+        if (trimmed) units.push(trimmed);
+      }
+    }
+    if (!units.length) return null;
+    const step = Math.max(1, Math.floor(units.length / 240));
+    const counts = {};
+    let classified = 0;
+    for (let i = 0; i < units.length; i += step) {
+      const lang = classifySubtitleLineLanguage(units[i]);
+      if (lang) {
+        counts[lang] = (counts[lang] || 0) + 1;
+        classified += 1;
+      }
+    }
+    if (classified < 8) return null;
+    const ranked = Object.entries(counts).map(([lang, n]) => ({ lang, share: n / classified })).sort((a, b) => b.share - a.share);
+    const top = ranked[0];
+    const second = ranked[1] || null;
+    const dual = !!(second && second.share >= 0.25);
+    return {
+      lang: top.lang,
+      secondaryLang: second ? second.lang : "",
+      shares: ranked,
+      dual,
+      pureLang: top.share >= 0.7 ? top.lang : "",
+      classified
+    };
+  }
+  async function probeTrackContentLanguage(track) {
+    if (!track || typeof track.id !== "number") return null;
+    const key = trackContentKey(track);
+    if (trackContentLanguageByKey.has(key)) return trackContentLanguageByKey.get(key);
+    let result = null;
+    try {
+      let path = getSubtitleFilePathForTrack(track);
+      if (path && !path.toLowerCase().endsWith(".srt")) {
+        path = isConvertibleSubtitlePath(path) ? await convertExternalSubtitleToSrt(path) : null;
+      }
+      if (!path) path = await extractEmbeddedSubToSrtForTrack(track);
+      if (path) {
+        const raw = file.read(path);
+        if (raw) {
+          const entries = parseSrt(raw);
+          result = detectTrackContentLanguage(entries.map((e) => e.content));
+        }
+      }
+    } catch (_) {
+      result = null;
+    }
+    trackContentLanguageByKey.set(key, result);
+    if (result) {
+      nativeSecondaryTrackCache = { key: "", track: null };
+      console.log(
+        `POLYSCRIPT: Track ${track.id} "${track.title || ""}" lang=${track.lang || ""} content=${result.lang}${result.dual ? `+${result.secondaryLang} (dual)` : ""} shares=${result.shares.map((s) => `${s.lang}:${s.share.toFixed(2)}`).join(",")}`
+      );
+    }
+    return result;
+  }
+  function probeAmbiguousSubtitleTracks(reason = "probe") {
+    if (trackContentProbePromise) return trackContentProbePromise;
+    const wanted = [getEffectiveTargetLang(), getSecondaryTargetLang()].map((l) => normalizeBaseLang(l || "")).filter(Boolean);
+    const probeKey = `${String(getVideoPath() || "")}|${wanted.join(",")}`;
+    if (trackContentProbeDoneKeys.has(probeKey)) return Promise.resolve();
+    trackContentProbeDoneKeys.add(probeKey);
+    trackContentProbePromise = (async () => {
+      try {
+        const tracks = listSubtitleTracks();
+        if (!tracks.length) return;
+        const probed = /* @__PURE__ */ new Set();
+        const probe = async (track) => {
+          if (!track || probed.has(track.id)) return;
+          probed.add(track.id);
+          await probeTrackContentLanguage(track);
+        };
+        for (const track of tracks) {
+          if (trackLanguageLabelIsAmbiguous(track)) await probe(track);
+        }
+        for (const track of tracks) {
+          const hint = normalizeBaseLang(getTrackLanguageHint(track));
+          if (hint && wanted.includes(hint)) await probe(track);
+        }
+        for (const lang of wanted) {
+          const havePure = tracks.some((t) => {
+            const c = getTrackContentLanguage(t);
+            return c && c.pureLang && normalizeBaseLang(c.pureLang) === lang;
+          });
+          if (havePure) continue;
+          const haveClaim = tracks.some((t) => normalizeBaseLang(getTrackLanguageHint(t)) === lang);
+          if (haveClaim) continue;
+          for (const track of tracks) {
+            if (probed.has(track.id)) continue;
+            await probe(track);
+            const c = getTrackContentLanguage(track);
+            if (c && c.pureLang && normalizeBaseLang(c.pureLang) === lang) break;
+          }
+        }
+        if (typeof syncSourceSubtitleTrack === "function") syncSourceSubtitleTrack();
+        if (!usingNativeTargetSubs && typeof tryUseNativeTargetSubtitles === "function") {
+          tryUseNativeTargetSubtitles();
+        }
+      } catch (_) {
+      }
+    })().finally(() => {
+      trackContentProbePromise = null;
+    });
+    return trackContentProbePromise;
   }
   function getRoutingTargetCode(targetLanguage) {
     const normalized = normalizeSubtitleComparisonText(targetLanguage);
@@ -9854,6 +10380,9 @@ Only output the transformed text, nothing else.`,
       if (track.default) score += 400;
       if (track["external-filename"] || track["external_filename"]) score += 120;
       const title = String(track.title || "").toLowerCase();
+      if (title.includes("forced")) {
+        score -= 200;
+      }
       if (title.includes("sdh") || title.includes("hearing") || title.includes("commentary")) {
         score -= 60;
       }
@@ -10551,7 +11080,15 @@ Only output the transformed text, nothing else.`,
     }
     return entries;
   }
+  var sentenceEntriesPromise = null;
   async function ensureSentenceEntries() {
+    if (sentenceEntriesPromise) return sentenceEntriesPromise;
+    sentenceEntriesPromise = ensureSentenceEntriesInner().finally(() => {
+      sentenceEntriesPromise = null;
+    });
+    return sentenceEntriesPromise;
+  }
+  async function ensureSentenceEntriesInner() {
     const currentSourceKey = getSelectedSubtitleSourceKey();
     if (subtitleEntries && subtitleEntries.length && subtitleEntriesSourceKey === currentSourceKey) {
       sentenceLiveMode = false;
@@ -10567,6 +11104,10 @@ Only output the transformed text, nothing else.`,
       path = await extractEmbeddedSubToSrt();
     }
     if (!path) return false;
+    const selectedNowKey = getSelectedSubtitleSourceKey();
+    if (currentSourceKey && selectedNowKey && selectedNowKey !== currentSourceKey) {
+      return ensureSentenceEntriesInner();
+    }
     try {
       const raw = file.read(path);
       if (!raw) return false;
@@ -10580,7 +11121,15 @@ Only output the transformed text, nothing else.`,
       return false;
     }
   }
+  var sourceSubtitleEntriesPromise = null;
   async function ensureSourceSubtitleEntries() {
+    if (sourceSubtitleEntriesPromise) return sourceSubtitleEntriesPromise;
+    sourceSubtitleEntriesPromise = ensureSourceSubtitleEntriesInner().finally(() => {
+      sourceSubtitleEntriesPromise = null;
+    });
+    return sourceSubtitleEntriesPromise;
+  }
+  async function ensureSourceSubtitleEntriesInner() {
     var _a5;
     if (!showSourceSubtitles && !getSecondaryTargetLang() || !hasExactSubtitleTimeline()) {
       sourceSubtitleEntries = null;
@@ -10589,7 +11138,11 @@ Only output the transformed text, nothing else.`,
       lastSourceOverlayText = "";
       return false;
     }
-    if (usingFullFileTranslation && Array.isArray(subtitleEntries) && subtitleEntries.length) {
+    const nativeSecondaryTrack = findNativeSecondaryTrack();
+    const secondaryTarget = getSecondaryTargetLang();
+    const originalSourceTrack = lastSourceSubId != null ? getSubtitleTrackById(lastSourceSubId) : null;
+    const sourceAlreadySecondaryLang = !!secondaryTarget && langMatchesTarget(getTrackLanguageHint(originalSourceTrack), secondaryTarget);
+    if (usingFullFileTranslation && Array.isArray(subtitleEntries) && subtitleEntries.length && (!nativeSecondaryTrack || sourceAlreadySecondaryLang)) {
       const sourceKey2 = `translated:${subtitleEntriesSourceKey}`;
       if (sourceSubtitleEntriesSourceKey === sourceKey2 && (sourceSubtitleEntries == null ? void 0 : sourceSubtitleEntries.length)) {
         return true;
@@ -10605,7 +11158,7 @@ Only output the transformed text, nothing else.`,
       lastSourceSubtitleIndex = -1;
       return sourceSubtitleEntries.length > 0;
     }
-    if (!usingNativeTargetSubs) {
+    if (!usingNativeTargetSubs && !nativeSecondaryTrack) {
       sourceSubtitleEntries = null;
       sourceSubtitleEntriesSourceKey = "";
       lastSourceSubtitleIndex = -1;
@@ -10614,7 +11167,7 @@ Only output the transformed text, nothing else.`,
     }
     const selectedTrack = getSelectedSubTrack();
     const selectedId = selectedTrack && typeof selectedTrack.id === "number" ? selectedTrack.id : null;
-    const sourceTrack = lastSourceSubId != null && lastSourceSubId !== selectedId ? getSubtitleTrackById(lastSourceSubId) : pickSecondarySourceTrack(selectedId);
+    const sourceTrack = nativeSecondaryTrack || (lastSourceSubId != null && lastSourceSubId !== selectedId ? getSubtitleTrackById(lastSourceSubId) : pickSecondarySourceTrack(selectedId));
     if (!sourceTrack || typeof sourceTrack.id !== "number") {
       sourceSubtitleEntries = null;
       sourceSubtitleEntriesSourceKey = "";
@@ -10634,7 +11187,16 @@ Only output the transformed text, nothing else.`,
     if (!path) {
       path = await extractEmbeddedSubToSrtForTrack(sourceTrack);
     }
+    const markLoadFailed = () => {
+      if (nativeSecondaryTrack && sourceTrack.id === nativeSecondaryTrack.id) {
+        nativeSecondaryLoadFailedKey = `${sourceTrack.id}:${String(getVideoPath() || "").trim()}`;
+        console.log(
+          `POLYSCRIPT-WARN: Native secondary subtitle entries unavailable for track ${sourceTrack.id}; falling back to machine translation.`
+        );
+      }
+    };
     if (!path) {
+      markLoadFailed();
       sourceSubtitleEntries = null;
       sourceSubtitleEntriesSourceKey = "";
       lastSourceSubtitleIndex = -1;
@@ -10643,12 +11205,21 @@ Only output the transformed text, nothing else.`,
     }
     try {
       const raw = file.read(path);
-      if (!raw) return false;
+      if (!raw) {
+        markLoadFailed();
+        return false;
+      }
       sourceSubtitleEntries = parseSrt(raw);
       sourceSubtitleEntriesSourceKey = sourceKey;
       lastSourceSubtitleIndex = -1;
-      return !!sourceSubtitleEntries.length;
+      if (sourceSubtitleEntries.length) {
+        nativeSecondaryLoadFailedKey = "";
+        return true;
+      }
+      markLoadFailed();
+      return false;
     } catch {
+      markLoadFailed();
       sourceSubtitleEntries = null;
       sourceSubtitleEntriesSourceKey = "";
       lastSourceSubtitleIndex = -1;
@@ -11292,6 +11863,8 @@ ${e.content}
   }
   event.on("iina.file-loaded", () => {
     invalidateTrackListCache();
+    trackContentLanguageByKey = /* @__PURE__ */ new Map();
+    trackContentProbeDoneKeys = /* @__PURE__ */ new Set();
     usingFullFileTranslation = false;
     usingNativeTargetSubs = false;
     clearSubtitleEntriesState();
@@ -11314,6 +11887,9 @@ ${e.content}
     liveTranscriptEntries = [];
     syncNativeSubtitleVisibility();
     setTimeout(() => maybeAutoSelectSourceSubtitleTrack("file-loaded"), 450);
+    setTimeout(() => {
+      void probeAmbiguousSubtitleTracks("file-loaded");
+    }, 900);
     setTimeout(initializeSubtitleSystem, 1500);
     if (autoLoadSubtitlesEnabled) {
       setTimeout(translateCurrentSubtitleFile, 2e3);
